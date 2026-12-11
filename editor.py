@@ -109,92 +109,6 @@ def flip_v(img):
     return cv2.flip(img, 0)
 
 
-def spectrum(img):
-    gray = to_gray(img).astype(np.float32)
-    shifted = np.fft.fftshift(np.fft.fft2(gray))
-    magnitude = np.log1p(np.abs(shifted))
-    low = float(magnitude.min())
-    span = max(float(magnitude.max()) - low, 1e-6)
-    magnitude = (magnitude - low) / span
-    scaled = np.clip(magnitude ** 2.0 * 255.0, 0, 255).astype(np.uint8)
-    return cv2.cvtColor(scaled, cv2.COLOR_GRAY2BGR)
-
-
-def ideal_filter(img, radius, keep_low):
-    gray = to_gray(img).astype(np.float32)
-    h, w = gray.shape
-    rows = np.arange(h).reshape(-1, 1) - h // 2
-    cols = np.arange(w).reshape(1, -1) - w // 2
-    distance = np.sqrt(rows ** 2.0 + cols ** 2.0)
-    inside = distance <= max(1.0, float(radius))
-    mask = inside if keep_low else np.logical_not(inside)
-    shifted = np.fft.fftshift(np.fft.fft2(gray))
-    result = np.real(np.fft.ifft2(np.fft.ifftshift(shifted * mask)))
-    if keep_low:
-        result = np.clip(result, 0, 255)
-    else:
-        result = np.abs(result)
-        top = float(np.percentile(result, 99.0))
-        result = np.clip(result / max(top, 1.0) * 255.0, 0, 255)
-    result = result.astype(np.uint8)
-    return cv2.cvtColor(result, cv2.COLOR_GRAY2BGR)
-
-
-def ideal_lowpass(img, radius):
-    return ideal_filter(img, radius, True)
-
-
-def ideal_highpass(img, radius):
-    return ideal_filter(img, radius, False)
-
-
-def threshold_image(img, value):
-    _, binary = cv2.threshold(to_gray(img), int(value), 255, cv2.THRESH_BINARY)
-    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
-
-
-def otsu_value(img):
-    value, _ = cv2.threshold(to_gray(img), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return int(value)
-
-
-def otsu_threshold(img):
-    _, binary = cv2.threshold(to_gray(img), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
-
-
-def region_growing(img, seed, tolerance):
-    gray = to_gray(img).astype(np.float32)
-    h, w = gray.shape
-    x = min(max(int(seed[0]), 0), w - 1)
-    y = min(max(int(seed[1]), 0), h - 1)
-    region = np.zeros((h, w), np.uint8)
-    region[y, x] = 1
-    for step in range(20):
-        mean = float(gray[region > 0].mean())
-        close = (np.abs(gray - mean) <= float(tolerance)).astype(np.uint8)
-        mask = np.zeros((h + 2, w + 2), np.uint8)
-        flags = 4 | cv2.FLOODFILL_MASK_ONLY | (255 << 8)
-        cv2.floodFill(close, mask, (x, y), 2, 0, 0, flags)
-        grown = mask[1:-1, 1:-1] > 0
-        if grown.sum() == 0 or grown.sum() == int((region > 0).sum()):
-            break
-        region = grown.astype(np.uint8)
-    inside = region > 0
-    out = cv2.cvtColor(gray.astype(np.uint8) // 3, cv2.COLOR_GRAY2BGR)
-    out[inside] = img[inside]
-    return out
-
-
-def kmeans_segmentation(img, k):
-    k = int(max(2, min(int(k), 12)))
-    data = img.reshape((-1, 3)).astype(np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
-    _, labels, centers = cv2.kmeans(data, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
-    centers = np.uint8(centers)
-    return centers[labels.flatten()].reshape(img.shape)
-
-
 def page_corners(img):
     height, width = img.shape[:2]
     factor = min(1.0, 900.0 / max(height, width))
@@ -297,69 +211,77 @@ def old_photo_restore(img):
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
-def touches_border(contour, width, height):
-    points = contour.reshape(-1, 2)
-    if points.size == 0:
-        return False
-    near_x = (points[:, 0] <= 2) | (points[:, 0] >= width - 3)
-    near_y = (points[:, 1] <= 2) | (points[:, 1] >= height - 3)
-    return bool(np.any(near_x | near_y))
+def fruit_skin(img):
+    smooth = cv2.GaussianBlur(img, (5, 5), 0)
+    hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
+    skin = ((hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 35)).astype(np.uint8) * 255
+    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return cv2.morphologyEx(skin, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
 
 
 def fruit_mask(img):
     height, width = img.shape[:2]
-    smooth = cv2.GaussianBlur(img, (7, 7), 0)
-    lab = cv2.cvtColor(smooth, cv2.COLOR_BGR2LAB).astype(np.float32)
-    border = np.concatenate([lab[:8].reshape(-1, 3), lab[-8:].reshape(-1, 3),
-                             lab[:, :8].reshape(-1, 3), lab[:, -8:].reshape(-1, 3)])
-    background = np.median(border, axis=0)
-    distance = np.linalg.norm(lab - background, axis=2)
-    body = (distance > 35.0).astype(np.uint8) * 255
-    body = cv2.morphologyEx(body, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
-    contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    mask = np.zeros((height, width), np.uint8)
-    if not contours:
-        return mask
-    free = [contour for contour in contours if not touches_border(contour, width, height)]
-    cv2.drawContours(mask, [max(free or contours, key=cv2.contourArea)], -1, 255, -1)
-    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
+    skin = fruit_skin(img)
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(skin)
+    keep = np.zeros_like(skin)
+    for index in range(1, count):
+        if float(stats[index, cv2.CC_STAT_AREA]) >= 0.002 * height * width:
+            keep[labels == index] = 255
+    filled = keep.copy()
+    pad = np.zeros((height + 2, width + 2), np.uint8)
+    cv2.floodFill(filled, pad, (0, 0), 255)
+    body = cv2.bitwise_or(keep, cv2.bitwise_not(filled))
+    return cv2.morphologyEx(body, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
 
 
 def fruit_damage(img):
+    height, width = img.shape[:2]
+    scale = min(height, width)
     mask = fruit_mask(img)
     if int(mask.sum()) == 0:
-        mask = np.full(img.shape[:2], 255, np.uint8)
-    inner = cv2.erode(mask, np.ones((15, 15), np.uint8))
-    if int(inner.sum()) == 0:
-        inner = mask
+        mask = np.full((height, width), 255, np.uint8)
+    body_area = float((mask > 0).sum())
+    depth = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    inside = depth > max(6.0, 0.03 * scale)
     smooth = cv2.GaussianBlur(img, (7, 7), 0)
-    hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV).astype(np.float32)
-    inside = inner > 0
-    healthy = float(np.median(hsv[:, :, 2][inside]))
-    dark = hsv[:, :, 2] < max(35.0, healthy * 0.68)
-    coloured = hsv[:, :, 1] > 40
-    spots = ((dark & coloured) & inside).astype(np.uint8) * 255
-    spots = cv2.morphologyEx(spots, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
-    spots = cv2.morphologyEx(spots, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    fruit_area = float(inside.sum())
-    percent = 100.0 * float((spots > 0).sum()) / max(fruit_area, 1.0)
+    hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1].astype(np.float32)
+    val = hsv[:, :, 2].astype(np.float32)
+    healthy_s = float(np.percentile(sat[inside], 85))
+    healthy_v = float(np.percentile(val[inside], 85))
+    window = max(15, int(scale * 0.18)) | 1
+    local_v = cv2.medianBlur(hsv[:, :, 2], window).astype(np.float32)
+    local_s = cv2.medianBlur(hsv[:, :, 1], window).astype(np.float32)
+    dark = (val < np.minimum(local_v * 0.78, healthy_v * 0.85)) & (sat < local_s * 0.95) & (val > 18)
+    mould = (sat < np.minimum(healthy_s * 0.62, local_s * 0.70)) & (val > 55)
+    void = (sat < 60) & ((val > 150) | (val < 70))
+    spots = (((dark | mould) & inside).astype(np.uint8)) * 255
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    spots = cv2.morphologyEx(spots, cv2.MORPH_OPEN, disc)
+    spots = cv2.morphologyEx(spots, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    least = max(90.0, 0.003 * body_area)
     count, labels, stats, centres = cv2.connectedComponentsWithStats(spots)
-    edge = cv2.boundingRect(inner)
-    out = img.copy()
-    found = 0
+    clean = np.zeros_like(spots)
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
     for index in range(1, count):
         area = float(stats[index, cv2.CC_STAT_AREA])
-        if area < max(80.0, 0.003 * fruit_area):
+        if area < least:
             continue
+        comp = (labels == index).astype(np.uint8)
+        ring = cv2.dilate(comp, ring_kernel) - comp
+        ring = ring > 0
+        if area < 0.20 * body_area and ring.sum() > 40 and float(void[ring].mean()) > 0.30:
+            continue
+        clean[labels == index] = 255
+    percent = 100.0 * float((clean > 0).sum()) / max(body_area, 1.0)
+    out = img.copy()
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(clean)
+    found = 0
+    for index in range(1, count):
         left = int(stats[index, cv2.CC_STAT_LEFT])
         top = int(stats[index, cv2.CC_STAT_TOP])
         wide = int(stats[index, cv2.CC_STAT_WIDTH])
         high = int(stats[index, cv2.CC_STAT_HEIGHT])
-        if left <= edge[0] + 3 or top <= edge[1] + 3:
-            continue
-        if left + wide >= edge[0] + edge[2] - 3 or top + high >= edge[1] + edge[3] - 3:
-            continue
         cv2.rectangle(out, (left, top), (left + wide, top + high), (0, 0, 255), 3)
         found += 1
     cv2.putText(out, "damaged %.1f%%" % percent, (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
@@ -428,8 +350,6 @@ class App:
         self.box = (0, 0)
         self.quiet = False
         self.value_labels = []
-        self.seed = None
-        self.grow_base = None
         self.scale = 1.0
         self.offset = (0, 0)
         self.build_window()
@@ -457,7 +377,6 @@ class App:
         self.view = tk.Label(self.root, bg="#111111", fg=GREY, text="Open an image")
         self.view.grid(row=1, column=1, sticky="nsew", padx=10, pady=10)
         self.view.bind("<Configure>", self.on_resize)
-        self.view.bind("<Button-1>", self.on_click)
 
         section(panel, "FILE")
         tk.Button(panel, text="Open image", bg=BUTTON, fg=TEXT, relief="flat",
@@ -487,38 +406,6 @@ class App:
             ("Cartoon", lambda: self.apply(cartoon)),
             ("Sketch", lambda: self.apply(sketch)),
         ], columns=3)
-
-        section(panel, "FREQUENCY DOMAIN (L9)")
-        tk.Button(panel, text="Spectrum (FFT)", bg=BUTTON, fg=TEXT, relief="flat",
-                  command=lambda: self.apply(spectrum)).pack(fill="x", pady=2)
-        self.low_radius = self.add_slider(panel, "Low radius", 1, 300, 30,
-                                          lambda v: self.tool_preview(ideal_lowpass, int(float(v))), 11)
-        self.high_radius = self.add_slider(panel, "High radius", 1, 300, 20,
-                                           lambda v: self.tool_preview(ideal_highpass, int(float(v))), 11)
-        grid_buttons(panel, [
-            ("Low-pass", lambda: self.apply(ideal_lowpass, int(float(self.low_radius.get())))),
-            ("High-pass", lambda: self.apply(ideal_highpass, int(float(self.high_radius.get())))),
-        ], columns=2)
-
-        section(panel, "SEGMENTATION (L10)")
-        self.threshold = self.add_slider(panel, "Threshold", 0, 255, 128,
-                                        lambda v: self.tool_preview(threshold_image, int(float(v))), 11)
-        self.otsu_label = tk.Label(panel, text="Otsu: press the button", bg=PANEL, fg=GREY)
-        self.otsu_label.pack(anchor="w")
-        grid_buttons(panel, [
-            ("Apply", lambda: self.apply(threshold_image, int(float(self.threshold.get())))),
-            ("Otsu", self.run_otsu),
-        ], columns=2)
-        self.tolerance = self.add_slider(panel, "Tolerance", 1, 80, 15, self.tolerance_preview, 11)
-        self.grow_hint = tk.Label(panel, text="Region growing: pick a seed", bg=PANEL, fg=GREY)
-        self.grow_hint.pack(anchor="w")
-        grid_buttons(panel, [
-            ("Region grow", self.start_grow),
-        ], columns=1)
-        self.k_value = self.add_slider(panel, "K", 2, 12, 4, None, 11)
-        grid_buttons(panel, [
-            ("K-means", lambda: self.apply(kmeans_segmentation, int(float(self.k_value.get())))),
-        ], columns=1)
 
         section(panel, "BONUS (OUTSIDE CURRICULUM)")
         grid_buttons(panel, [
@@ -573,8 +460,6 @@ class App:
         self.image = img.copy()
         self.history = []
         self.name = os.path.basename(path)
-        self.seed = None
-        self.grow_base = None
         self.reset_sliders()
         self.show(self.image)
 
@@ -624,18 +509,6 @@ class App:
             return
         self.show(self.current())
 
-    def tool_preview(self, func, value):
-        self.update_values()
-        if self.quiet or self.image is None:
-            return
-        self.show(func(self.image, value))
-
-    def tolerance_preview(self, value=None):
-        self.update_values()
-        if self.quiet or self.grow_base is None or self.seed is None:
-            return
-        self.show(region_growing(self.grow_base, self.seed, int(float(self.tolerance.get()))))
-
     def update_values(self):
         for slider, label, start in self.value_labels:
             label.configure(text=slider.get())
@@ -654,7 +527,6 @@ class App:
         if len(self.history) > 10:
             self.history.pop(0)
         self.image = func(self.current(), *args)
-        self.grow_base = None
         self.reset_sliders()
         self.show(self.image)
 
@@ -662,7 +534,6 @@ class App:
         if not self.history:
             return
         self.image = self.history.pop()
-        self.grow_base = None
         self.reset_sliders()
         self.show(self.image)
 
@@ -671,7 +542,6 @@ class App:
             return
         self.history = []
         self.image = self.original.copy()
-        self.grow_base = None
         self.reset_sliders()
         self.show(self.image)
 
@@ -685,36 +555,7 @@ class App:
         height = int(self.image.shape[0] * width / self.image.shape[1])
         self.history.append(self.image.copy())
         self.image = cv2.resize(self.current(), (width, height))
-        self.grow_base = None
         self.reset_sliders()
-        self.show(self.image)
-
-    def run_otsu(self):
-        if self.image is None:
-            return
-        value = otsu_value(self.current())
-        self.apply(otsu_threshold)
-        self.otsu_label.configure(text="Otsu picked T = %d" % value)
-
-    def start_grow(self):
-        if self.image is None:
-            return
-        self.grow_base = self.image.copy()
-        self.grow_hint.configure(text="Region growing: click the image")
-
-    def on_click(self, event):
-        if self.image is None or self.grow_base is None:
-            return
-        x = int((event.x - self.offset[0]) / self.scale)
-        y = int((event.y - self.offset[1]) / self.scale)
-        if not (0 <= x < self.image.shape[1] and 0 <= y < self.image.shape[0]):
-            return
-        self.seed = (x, y)
-        self.history.append(self.image.copy())
-        if len(self.history) > 10:
-            self.history.pop(0)
-        self.image = region_growing(self.grow_base, self.seed, int(float(self.tolerance.get())))
-        self.grow_hint.configure(text="Region growing: seed %d, %d" % (x, y))
         self.show(self.image)
 
     def run_document(self):
@@ -744,7 +585,6 @@ class App:
         if len(self.history) > 10:
             self.history.pop(0)
         self.image, percent, spots = fruit_damage(self.current())
-        self.grow_base = None
         self.reset_sliders()
         self.show(self.image)
         self.report.configure(text="damaged area %.1f%% of the fruit, %d spot(s) boxed" % (percent, spots))
