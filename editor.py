@@ -540,7 +540,7 @@ class App:
             ("Sketch", lambda: self.apply(sketch)),
         ], columns=3)
 
-        section(panel, "BONUS (OUTSIDE CURRICULUM)")
+        section(panel, "APPLICATIONS")
         grid_buttons(panel, [
             ("Doc scan", self.run_document),
             ("Restore", self.run_restore),
