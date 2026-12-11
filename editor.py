@@ -257,33 +257,12 @@ def blur_report(img):
 
 
 def scratch_mask(img):
-    gray = to_gray(img)
-    smooth = cv2.medianBlur(gray, 5)
-    streaks = cv2.morphologyEx(smooth, cv2.MORPH_TOPHAT,
-                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
-    dots = np.clip(smooth.astype(np.int16) - cv2.medianBlur(smooth, 15).astype(np.int16), 0, 255).astype(np.uint8)
-    streak_floor = 30.0
-    dot_floor = 22.0
-    height, width = gray.shape[:2]
-    while True:
-        streak_level, _ = cv2.threshold(streaks, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        dot_level, _ = cv2.threshold(dots, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        streak_level = max(float(streak_level), streak_floor)
-        dot_level = max(float(dot_level), dot_floor)
-        marks = (((streaks >= streak_level) | (dots >= dot_level)).astype(np.uint8)) * 255
-        reach = cv2.distanceTransform(marks, cv2.DIST_L2, 5)
-        count, labels, stats, centres = cv2.connectedComponentsWithStats(marks, 8)
-        thin = np.zeros_like(marks)
-        for index in range(1, count):
-            if float(stats[index, cv2.CC_STAT_AREA]) < 3.0:
-                continue
-            if float(reach[labels == index].max()) <= 3.2:
-                thin[labels == index] = 255
-        thin = cv2.dilate(thin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-        if float((thin > 0).sum()) <= 0.06 * height * width:
-            return thin
-        streak_floor += 6.0
-        dot_floor += 6.0
+    base = cv2.medianBlur(img, 3)
+    gray = to_gray(base)
+    med = cv2.medianBlur(gray, 5)
+    diff = gray.astype(np.int16) - med.astype(np.int16)
+    mask = (((diff > 15) | (diff < -15)).astype(np.uint8)) * 255
+    return cv2.dilate(mask, np.ones((3, 3), np.uint8))
 
 
 def scratch_count(img):
@@ -296,37 +275,23 @@ def scratch_count(img):
 
 
 def old_photo_restore(img):
+    first = cv2.medianBlur(img, 3)
     mask = scratch_mask(img)
-    filled = np.where(mask[:, :, None] > 0, cv2.medianBlur(img, 5), img)
-    repaired = cv2.inpaint(filled, mask, 5, cv2.INPAINT_NS)
-    heavy = cv2.fastNlMeansDenoisingColored(repaired, None, 12, 12, 7, 21)
-    heavy = cv2.medianBlur(heavy, 3)
-    light = cv2.fastNlMeansDenoisingColored(repaired, None, 4, 4, 7, 21)
-    smooth = cv2.cvtColor(heavy, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    edges = cv2.magnitude(cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3),
-                          cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3))
-    weight = cv2.GaussianBlur(np.clip((edges - 8.0) / 28.0, 0, 1), (0, 0), 1.5)
-    blended = heavy.astype(np.float32) + 1.2 * (light.astype(np.float32) - heavy.astype(np.float32)) * weight[:, :, None]
-    blended = np.clip(blended, 0, 255).astype(np.uint8)
-    lab = cv2.cvtColor(blended, cv2.COLOR_BGR2LAB)
-    lightness, a, b = cv2.split(lab)
-    plane = lightness.astype(np.float32)
-    soft = cv2.GaussianBlur(plane, (0, 0), 1.2)
-    detail = np.clip(plane - soft, -10, 10) * weight
-    lightness = np.clip(plane + 2.0 * detail, 0, 255).astype(np.uint8)
-    lifted = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
-    lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
-    lightness, a, b = cv2.split(lab)
-    lightness = np.clip((lightness.astype(np.float32) - 128.0) * 1.03 + 128.0, 0, 255).astype(np.uint8)
-    lifted = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
-    planes = cv2.split(lifted.astype(np.float32))
+    second = cv2.inpaint(first, mask, 3, cv2.INPAINT_NS)
+    third = cv2.medianBlur(second, 3)
+    lab = cv2.cvtColor(third, cv2.COLOR_BGR2LAB)
+    lightness = lab[:, :, 0].astype(np.float32)
+    low, high = np.percentile(lightness, (1, 99))
+    stretch = np.clip((lightness - low) * 255.0 / max(float(high - low), 1.0), 0, 255).astype(np.uint8)
+    stretch = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(stretch)
+    soft = cv2.GaussianBlur(stretch, (0, 0), 1.0)
+    lab[:, :, 0] = cv2.addWeighted(stretch, 1.6, soft, -0.6, 0)
+    out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    planes = cv2.split(out.astype(np.float32))
     means = [float(plane.mean()) for plane in planes]
     average = sum(means) / 3.0
-    balanced = cv2.merge([np.clip(plane * float(np.clip(average / max(mean, 1.0), 0.96, 1.04)), 0, 255).astype(np.uint8)
-                          for plane, mean in zip(planes, means)])
-    hsv = cv2.cvtColor(balanced, cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.04, 0, 255)
-    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+    return cv2.merge([np.clip(plane * (average / max(mean, 1.0)), 0, 255).astype(np.uint8)
+                      for plane, mean in zip(planes, means)])
 
 
 def fruit_skin(img):
