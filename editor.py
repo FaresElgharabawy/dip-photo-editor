@@ -191,6 +191,8 @@ def warp_paper(img):
     quad, found = paper_quad(img)
     if quad is None:
         return img.copy()
+    if abs(cv2.contourArea(np.array(quad, np.float32))) >= 0.98 * img.shape[0] * img.shape[1]:
+        return img.copy()
     top_left, top_right, bottom_right, bottom_left = order_corners(quad)
     centre = np.array([top_left, top_right, bottom_right, bottom_left], np.float32).mean(axis=0)
     grow = 1.03
@@ -227,29 +229,50 @@ def warp_paper(img):
 
 
 def scan_binarize(img):
-    flat = remove_shadow(img)
-    gray = cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY)
-    gray = cv2.medianBlur(gray, 3)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     height, width = gray.shape[:2]
-    block = max(15, (min(height, width) // 20) | 1)
-    spread = float(gray.std())
-    if spread < 46.0:
-        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    else:
-        binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                       cv2.THRESH_BINARY, block, 12)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
-    band = max(4, int(0.03 * min(height, width)))
+    short = min(height, width)
+    k = max(25, short // 25)
+    if k % 2 == 0:
+        k += 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+    bg = cv2.GaussianBlur(bg, (0, 0), k / 3.0)
+    flat = cv2.divide(gray, np.maximum(bg, 1), scale=255)
+    low, high = np.percentile(flat, (2, 99))
+    stretched = np.clip((flat.astype(np.float32) - low) * 255.0 / max(float(high - low), 1.0), 0, 255).astype(np.uint8)
+    level, _ = cv2.threshold(stretched, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, binary = cv2.threshold(stretched, level, 255, cv2.THRESH_BINARY)
+    band = max(4, int(0.03 * short))
     binary[:band, :] = 255
     binary[-band:, :] = 255
     binary[:, :band] = 255
     binary[:, -band:] = 255
-    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+    ratio = float((binary < 128).mean())
+    if 0.005 <= ratio <= 0.35:
+        return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR), ratio, 0
+    block = max(15, (short // 20) | 1)
+    alt = cv2.adaptiveThreshold(stretched, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY, block, 6)
+    alt[:band, :] = 255
+    alt[-band:, :] = 255
+    alt[:, :band] = 255
+    alt[:, -band:] = 255
+    ratio = float((alt < 128).mean())
+    if 0.005 <= ratio <= 0.35:
+        return cv2.cvtColor(alt, cv2.COLOR_GRAY2BGR), ratio, 1
+    page = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(stretched)
+    page[:band, :] = 255
+    page[-band:, :] = 255
+    page[:, :band] = 255
+    page[:, -band:] = 255
+    return cv2.cvtColor(page, cv2.COLOR_GRAY2BGR), ratio, -1
 
 
 def document_enhance(img):
     return scan_binarize(warp_paper(img))
+
+
 def blur_report(img):
     variance = float(cv2.Laplacian(to_gray(img), cv2.CV_64F).var())
     verdict = "sharp" if variance >= 100.0 else "blurry"
@@ -284,8 +307,8 @@ def old_photo_restore(img):
     low, high = np.percentile(lightness, (1, 99))
     stretch = np.clip((lightness - low) * 255.0 / max(float(high - low), 1.0), 0, 255).astype(np.uint8)
     stretch = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(stretch)
-    soft = cv2.GaussianBlur(stretch, (0, 0), 1.0)
-    lab[:, :, 0] = cv2.addWeighted(stretch, 1.6, soft, -0.6, 0)
+    soft = cv2.GaussianBlur(stretch, (0, 0), 1.2)
+    lab[:, :, 0] = cv2.addWeighted(stretch, 1.9, soft, -0.9, 0)
     out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
     planes = cv2.split(out.astype(np.float32))
     means = [float(plane.mean()) for plane in planes]
@@ -664,12 +687,21 @@ class App:
         base = self.current()
         found = page_corners(base) is not None
         variance, verdict = blur_report(base)
-        self.apply(document_enhance)
+        self.history.append(self.image.copy())
+        if len(self.history) > 10:
+            self.history.pop(0)
+        self.image, ratio, mode = document_enhance(base)
+        self.reset_sliders()
+        self.show(self.image)
         if found:
             page = "page outline found and flattened"
         else:
             page = "no page outline found, shadow and contrast only"
-        self.report.configure(text="Laplacian variance %.0f: %s. %s" % (variance, verdict, page))
+        if mode < 0:
+            ink = "ink %.1f%% (grey fallback)"
+        else:
+            ink = "ink %.1f%%"
+        self.report.configure(text="Laplacian variance %.0f: %s. %s, " % (variance, verdict, page) + ink % (100.0 * ratio))
 
     def run_restore(self):
         if self.image is None:
