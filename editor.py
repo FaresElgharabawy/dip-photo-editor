@@ -546,7 +546,7 @@ class App:
             ("Restore", self.run_restore),
             ("Fruit", self.run_fruit),
         ], columns=3)
-        self.report = tk.Label(panel, text="press a bonus button to see its report",
+        self.report = tk.Label(panel, text="press an application button to see its report",
                                bg=PANEL, fg=GREY, wraplength=238, justify="left")
         self.report.pack(anchor="w")
 
