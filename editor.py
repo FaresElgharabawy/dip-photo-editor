@@ -240,10 +240,11 @@ def scan_binarize(img):
                                        cv2.THRESH_BINARY, block, 12)
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
-    binary[:2, :] = 255
-    binary[-2:, :] = 255
-    binary[:, :2] = 255
-    binary[:, -2:] = 255
+    band = max(4, int(0.03 * min(height, width)))
+    binary[:band, :] = 255
+    binary[-band:, :] = 255
+    binary[:, :band] = 255
+    binary[:, -band:] = 255
     return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
 
@@ -258,24 +259,31 @@ def blur_report(img):
 def scratch_mask(img):
     gray = to_gray(img)
     smooth = cv2.medianBlur(gray, 5)
-    level_base = cv2.medianBlur(gray, 5).astype(np.int16)
-    delta = np.abs(gray.astype(np.int16) - level_base)
-    level, _ = cv2.threshold(delta.astype(np.uint8), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    level = max(float(level), 18.0)
-    grain = ((delta >= level).astype(np.uint8)) * 255
     streaks = cv2.morphologyEx(smooth, cv2.MORPH_TOPHAT,
                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
-    streak_level, _ = cv2.threshold(streaks, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    streak_level = max(float(streak_level), 25.0)
-    long_marks = ((streaks >= streak_level).astype(np.uint8)) * 255
-    count, labels, stats, centres = cv2.connectedComponentsWithStats(long_marks)
-    keep = np.zeros_like(long_marks)
-    for index in range(1, count):
-        if float(stats[index, cv2.CC_STAT_AREA]) >= 40.0:
-            keep[labels == index] = 255
-    spots = cv2.bitwise_or(grain, keep)
-    spots = cv2.dilate(spots, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    return spots
+    dots = np.clip(smooth.astype(np.int16) - cv2.medianBlur(smooth, 15).astype(np.int16), 0, 255).astype(np.uint8)
+    streak_floor = 30.0
+    dot_floor = 22.0
+    height, width = gray.shape[:2]
+    while True:
+        streak_level, _ = cv2.threshold(streaks, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        dot_level, _ = cv2.threshold(dots, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        streak_level = max(float(streak_level), streak_floor)
+        dot_level = max(float(dot_level), dot_floor)
+        marks = (((streaks >= streak_level) | (dots >= dot_level)).astype(np.uint8)) * 255
+        reach = cv2.distanceTransform(marks, cv2.DIST_L2, 5)
+        count, labels, stats, centres = cv2.connectedComponentsWithStats(marks, 8)
+        thin = np.zeros_like(marks)
+        for index in range(1, count):
+            if float(stats[index, cv2.CC_STAT_AREA]) < 3.0:
+                continue
+            if float(reach[labels == index].max()) <= 3.2:
+                thin[labels == index] = 255
+        thin = cv2.dilate(thin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        if float((thin > 0).sum()) <= 0.06 * height * width:
+            return thin
+        streak_floor += 6.0
+        dot_floor += 6.0
 
 
 def scratch_count(img):
@@ -289,23 +297,35 @@ def scratch_count(img):
 
 def old_photo_restore(img):
     mask = scratch_mask(img)
-    patch = cv2.medianBlur(img, 5)
-    cleaned = np.where(mask[:, :, None] > 0, patch, img)
-    repaired = cv2.inpaint(cleaned, mask, 5, cv2.INPAINT_NS)
-    denoised = cv2.fastNlMeansDenoisingColored(repaired, None, 7, 7, 7, 21)
-    soft = cv2.GaussianBlur(denoised, (0, 0), 1.2)
-    sharp = cv2.addWeighted(denoised, 1.45, soft, -0.45, 0)
-    lab = cv2.cvtColor(sharp, cv2.COLOR_BGR2LAB)
+    filled = np.where(mask[:, :, None] > 0, cv2.medianBlur(img, 5), img)
+    repaired = cv2.inpaint(filled, mask, 5, cv2.INPAINT_NS)
+    heavy = cv2.fastNlMeansDenoisingColored(repaired, None, 12, 12, 7, 21)
+    heavy = cv2.medianBlur(heavy, 3)
+    light = cv2.fastNlMeansDenoisingColored(repaired, None, 4, 4, 7, 21)
+    smooth = cv2.cvtColor(heavy, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    edges = cv2.magnitude(cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3),
+                          cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3))
+    weight = cv2.GaussianBlur(np.clip((edges - 8.0) / 28.0, 0, 1), (0, 0), 1.5)
+    blended = heavy.astype(np.float32) + 1.2 * (light.astype(np.float32) - heavy.astype(np.float32)) * weight[:, :, None]
+    blended = np.clip(blended, 0, 255).astype(np.uint8)
+    lab = cv2.cvtColor(blended, cv2.COLOR_BGR2LAB)
     lightness, a, b = cv2.split(lab)
-    lightness = np.clip((lightness.astype(np.float32) - 128.0) * 1.06 + 128.0, 0, 255).astype(np.uint8)
+    plane = lightness.astype(np.float32)
+    soft = cv2.GaussianBlur(plane, (0, 0), 1.2)
+    detail = np.clip(plane - soft, -10, 10) * weight
+    lightness = np.clip(plane + 2.0 * detail, 0, 255).astype(np.uint8)
+    lifted = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
+    lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
+    lightness, a, b = cv2.split(lab)
+    lightness = np.clip((lightness.astype(np.float32) - 128.0) * 1.03 + 128.0, 0, 255).astype(np.uint8)
     lifted = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
     planes = cv2.split(lifted.astype(np.float32))
     means = [float(plane.mean()) for plane in planes]
     average = sum(means) / 3.0
-    balanced = cv2.merge([np.clip(plane * (average / max(mean, 1.0)), 0, 255).astype(np.uint8)
+    balanced = cv2.merge([np.clip(plane * float(np.clip(average / max(mean, 1.0), 0.96, 1.04)), 0, 255).astype(np.uint8)
                           for plane, mean in zip(planes, means)])
     hsv = cv2.cvtColor(balanced, cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.06, 0, 255)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.04, 0, 255)
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
@@ -330,15 +350,18 @@ def fruit_mask(img):
     holes = (body == 0).astype(np.uint8)
     count, labels, stats, centres = cv2.connectedComponentsWithStats(holes)
     filled = body.copy()
+    bright = float(np.median(hsv[:, :, 2][skin > 0]))
     for index in range(1, count):
         left = stats[index, cv2.CC_STAT_LEFT]
         top = stats[index, cv2.CC_STAT_TOP]
         wide = stats[index, cv2.CC_STAT_WIDTH]
         high = stats[index, cv2.CC_STAT_HEIGHT]
-        if left <= 0 or top <= 0 or left + wide >= width or top + high >= height:
+        area = float(stats[index, cv2.CC_STAT_AREA])
+        edge = left <= 0 or top <= 0 or left + wide >= width or top + high >= height
+        if edge and area > 0.05 * height * width:
             continue
         patch = labels == index
-        if float(hsv[:, :, 2][patch].mean()) < 0.78 * float(np.median(hsv[:, :, 2][skin > 0])):
+        if float(hsv[:, :, 2][patch].mean()) < 0.78 * bright:
             continue
         filled[patch] = 255
     return filled
@@ -348,7 +371,6 @@ def fruit_damage(img):
     height, width = img.shape[:2]
     scale = min(height, width)
     lab = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
-    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV).astype(np.float32)
     lightness = lab[:, :, 0]
     left = lab[:, :, 1] - 128.0
     right = lab[:, :, 2] - 128.0
@@ -362,18 +384,25 @@ def fruit_damage(img):
     fruit_chroma = float(np.median(chroma[body & (chroma > np.percentile(chroma[body], 60))]))
     fruit_purity = float(np.median(purity[body & (purity > np.percentile(purity[body], 60))]))
     fruit_light = float(np.median(lightness[body]))
+    fruit_left = float(np.median(left[body]))
+    fruit_right = float(np.median(right[body]))
+    spread = np.sqrt((lightness - fruit_light) ** 2 + (left - fruit_left) ** 2 + (right - fruit_right) ** 2)
+    typical = float(np.median(spread[body]))
+    wobble = float(np.median(np.abs(spread[body] - typical)))
+    apart = max(20.0, typical + 3.0 * wobble)
     rim = max(3, int(0.02 * scale))
     core = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim + 1, 2 * rim + 1)))
     colour = chroma / max(fruit_chroma, 1.0)
     tone = purity / max(fruit_purity, 0.001)
     mould = colour < 0.55
-    rot = (colour < 0.78) & (tone < 0.88)
+    rot = (colour < 0.80) & (tone < 0.90)
     dark = (lightness < 0.80 * fruit_light) & (tone < 0.72)
-    spots = (((mould | rot | dark) & (core > 0)).astype(np.uint8)) * 255
+    off = (spread > apart) & ((lightness < 0.95 * fruit_light) | (colour < 0.75))
+    spots = (((mould | rot | dark | off) & (core > 0)).astype(np.uint8)) * 255
     disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     spots = cv2.morphologyEx(spots, cv2.MORPH_OPEN, disc)
     spots = cv2.morphologyEx(spots, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    least = max(40.0, 0.003 * float(body.sum()))
+    least = max(200.0, 0.012 * float(body.sum()))
     count, labels, stats, centres = cv2.connectedComponentsWithStats(spots)
     clean = np.zeros_like(spots)
     for index in range(1, count):
@@ -388,10 +417,12 @@ def fruit_damage(img):
         spot_top = int(stats[index, cv2.CC_STAT_TOP])
         spot_wide = int(stats[index, cv2.CC_STAT_WIDTH])
         spot_high = int(stats[index, cv2.CC_STAT_HEIGHT])
-        cv2.rectangle(out, (spot_left, spot_top), (spot_left + spot_wide, spot_top + spot_high), (0, 0, 255), 3)
+        cv2.rectangle(out, (spot_left, spot_top), (spot_left + spot_wide, spot_top + spot_high), (0, 0, 255), 2)
         found += 1
-    cv2.putText(out, "damaged %.1f%%" % percent, (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+    cv2.putText(out, 'damaged %.1f%%' % percent, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
     return out, percent, found
+
+
 def grid_buttons(parent, items, columns=2):
     box = tk.Frame(parent, bg=PANEL)
     box.pack(fill="x")
