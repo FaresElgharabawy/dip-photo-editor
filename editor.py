@@ -187,27 +187,22 @@ def paper_quad(img):
     return box.astype(np.float32), True
 
 
-def warp_paper(img):
+def page_geometry(img):
     quad, found = paper_quad(img)
     if quad is None:
-        return img.copy()
-    if abs(cv2.contourArea(np.array(quad, np.float32))) >= 0.98 * img.shape[0] * img.shape[1]:
-        return img.copy()
+        return None
     top_left, top_right, bottom_right, bottom_left = order_corners(quad)
-    centre = np.array([top_left, top_right, bottom_right, bottom_left], np.float32).mean(axis=0)
-    grow = 1.03
-    top_left = centre + (top_left - centre) * grow
-    top_right = centre + (top_right - centre) * grow
-    bottom_right = centre + (bottom_right - centre) * grow
-    bottom_left = centre + (bottom_left - centre) * grow
     width = int(max(np.linalg.norm(bottom_right - bottom_left), np.linalg.norm(top_right - top_left)))
     height = int(max(np.linalg.norm(top_right - bottom_right), np.linalg.norm(top_left - bottom_left)))
     if width < 60 or height < 60:
-        return img.copy()
+        return None
     source = np.array([top_left, top_right, bottom_right, bottom_left], np.float32)
     target = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], np.float32)
-    matrix = cv2.getPerspectiveTransform(source, target)
-    warped = cv2.warpPerspective(img, matrix, (width, height), flags=cv2.INTER_CUBIC)
+    return cv2.getPerspectiveTransform(source, target), width, height
+
+
+def sheet_region(warped):
+    height, width = warped.shape[:2]
     hsv = cv2.cvtColor(warped, cv2.COLOR_BGR2HSV)
     sheet = ((hsv[:, :, 1] < 110) & (hsv[:, :, 2] > 90)).astype(np.uint8) * 255
     count, labels, stats, centres = cv2.connectedComponentsWithStats(sheet)
@@ -215,15 +210,26 @@ def warp_paper(img):
     for index in range(1, count):
         if stats[index, cv2.CC_STAT_AREA] > best:
             best = int(stats[index, cv2.CC_STAT_AREA])
-    if best >= 0.35 * width * height:
-        for index in range(1, count):
-            if int(stats[index, cv2.CC_STAT_AREA]) == best:
-                keep = (labels == index).astype(np.uint8) * 255
-        filled = keep.copy()
-        pad = np.zeros((height + 2, width + 2), np.uint8)
-        cv2.floodFill(filled, pad, (0, 0), 255)
-        keep = cv2.bitwise_or(keep, cv2.bitwise_not(filled))
-        keep = cv2.dilate(keep, np.ones((9, 9), np.uint8))
+    if best < 0.35 * width * height:
+        return None
+    for index in range(1, count):
+        if int(stats[index, cv2.CC_STAT_AREA]) == best:
+            keep = (labels == index).astype(np.uint8) * 255
+    filled = keep.copy()
+    pad = np.zeros((height + 2, width + 2), np.uint8)
+    cv2.floodFill(filled, pad, (0, 0), 255)
+    keep = cv2.bitwise_or(keep, cv2.bitwise_not(filled))
+    return cv2.dilate(keep, np.ones((9, 9), np.uint8))
+
+
+def warp_paper(img):
+    geometry = page_geometry(img)
+    if geometry is None:
+        return img.copy()
+    matrix, width, height = geometry
+    warped = cv2.warpPerspective(img, matrix, (width, height), flags=cv2.INTER_CUBIC)
+    keep = sheet_region(warped)
+    if keep is not None:
         warped[keep == 0] = (255, 255, 255)
     return warped
 
@@ -243,34 +249,38 @@ def scan_binarize(img):
     stretched = np.clip((flat.astype(np.float32) - low) * 255.0 / max(float(high - low), 1.0), 0, 255).astype(np.uint8)
     level, _ = cv2.threshold(stretched, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, binary = cv2.threshold(stretched, level, 255, cv2.THRESH_BINARY)
-    band = max(4, int(0.03 * short))
-    binary[:band, :] = 255
-    binary[-band:, :] = 255
-    binary[:, :band] = 255
-    binary[:, -band:] = 255
     ratio = float((binary < 128).mean())
     if 0.005 <= ratio <= 0.35:
-        return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR), ratio, 0
+        return binary, ratio, 0
     block = max(15, (short // 20) | 1)
     alt = cv2.adaptiveThreshold(stretched, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                 cv2.THRESH_BINARY, block, 6)
-    alt[:band, :] = 255
-    alt[-band:, :] = 255
-    alt[:, :band] = 255
-    alt[:, -band:] = 255
-    ratio = float((alt < 128).mean())
-    if 0.005 <= ratio <= 0.35:
-        return cv2.cvtColor(alt, cv2.COLOR_GRAY2BGR), ratio, 1
+    alt_ratio = float((alt < 128).mean())
+    if 0.005 <= alt_ratio <= 0.35:
+        return alt, alt_ratio, 1
     page = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(stretched)
-    page[:band, :] = 255
-    page[-band:, :] = 255
-    page[:, :band] = 255
-    page[:, -band:] = 255
-    return cv2.cvtColor(page, cv2.COLOR_GRAY2BGR), ratio, -1
+    return page, ratio, -1
 
 
 def document_enhance(img):
-    return scan_binarize(warp_paper(img))
+    mask, ratio, mode = scan_binarize(img)
+    geometry = page_geometry(img)
+    if geometry is not None:
+        matrix, width, height = geometry
+        page = cv2.warpPerspective(img, matrix, (width, height), flags=cv2.INTER_LINEAR)
+        flag = cv2.INTER_NEAREST if mode >= 0 else cv2.INTER_LINEAR
+        mask = cv2.warpPerspective(mask, matrix, (width, height), flags=flag, borderValue=255)
+        keep = sheet_region(page)
+        if keep is not None:
+            mask[keep == 0] = 255
+    height, width = mask.shape[:2]
+    band = max(4, int(0.03 * min(height, width)))
+    mask[:band, :] = 255
+    mask[-band:, :] = 255
+    mask[:, :band] = 255
+    mask[:, -band:] = 255
+    ratio = float((mask < 128).mean())
+    return cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR), ratio, mode
 
 
 def blur_report(img):
