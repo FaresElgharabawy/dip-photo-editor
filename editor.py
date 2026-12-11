@@ -162,16 +162,93 @@ def remove_shadow(img):
     return cv2.merge(planes)
 
 
-def document_enhance(img):
-    flat = remove_shadow(flatten_page(img))
+def paper_quad(img):
+    corners = page_corners(img)
+    if corners is not None:
+        return corners, True
+    height, width = img.shape[:2]
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    paper = ((hsv[:, :, 1] < 95) & (hsv[:, :, 2] > 105)).astype(np.uint8) * 255
+    paper = cv2.morphologyEx(paper, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    paper = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(paper)
+    best = 0
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] > best:
+            best = int(stats[index, cv2.CC_STAT_AREA])
+    if best < 0.15 * height * width:
+        return None, False
+    for index in range(1, count):
+        if int(stats[index, cv2.CC_STAT_AREA]) == best:
+            sheet = (labels == index).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(sheet, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hull = cv2.convexHull(max(contours, key=cv2.contourArea))
+    box = cv2.boxPoints(cv2.minAreaRect(hull))
+    return box.astype(np.float32), True
+
+
+def warp_paper(img):
+    quad, found = paper_quad(img)
+    if quad is None:
+        return img.copy()
+    top_left, top_right, bottom_right, bottom_left = order_corners(quad)
+    centre = np.array([top_left, top_right, bottom_right, bottom_left], np.float32).mean(axis=0)
+    grow = 1.03
+    top_left = centre + (top_left - centre) * grow
+    top_right = centre + (top_right - centre) * grow
+    bottom_right = centre + (bottom_right - centre) * grow
+    bottom_left = centre + (bottom_left - centre) * grow
+    width = int(max(np.linalg.norm(bottom_right - bottom_left), np.linalg.norm(top_right - top_left)))
+    height = int(max(np.linalg.norm(top_right - bottom_right), np.linalg.norm(top_left - bottom_left)))
+    if width < 60 or height < 60:
+        return img.copy()
+    source = np.array([top_left, top_right, bottom_right, bottom_left], np.float32)
+    target = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], np.float32)
+    matrix = cv2.getPerspectiveTransform(source, target)
+    warped = cv2.warpPerspective(img, matrix, (width, height), flags=cv2.INTER_CUBIC)
+    hsv = cv2.cvtColor(warped, cv2.COLOR_BGR2HSV)
+    sheet = ((hsv[:, :, 1] < 110) & (hsv[:, :, 2] > 90)).astype(np.uint8) * 255
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(sheet)
+    best = 0
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] > best:
+            best = int(stats[index, cv2.CC_STAT_AREA])
+    if best >= 0.35 * width * height:
+        for index in range(1, count):
+            if int(stats[index, cv2.CC_STAT_AREA]) == best:
+                keep = (labels == index).astype(np.uint8) * 255
+        filled = keep.copy()
+        pad = np.zeros((height + 2, width + 2), np.uint8)
+        cv2.floodFill(filled, pad, (0, 0), 255)
+        keep = cv2.bitwise_or(keep, cv2.bitwise_not(filled))
+        keep = cv2.dilate(keep, np.ones((9, 9), np.uint8))
+        warped[keep == 0] = (255, 255, 255)
+    return warped
+
+
+def scan_binarize(img):
+    flat = remove_shadow(img)
     gray = cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY)
-    gray = cv2.fastNlMeansDenoising(gray, None, 12, 7, 21)
-    gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-    soft = cv2.GaussianBlur(gray, (0, 0), 1.5)
-    sharp = cv2.addWeighted(gray, 1.7, soft, -0.7, 0)
-    return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+    gray = cv2.medianBlur(gray, 3)
+    height, width = gray.shape[:2]
+    block = max(15, (min(height, width) // 20) | 1)
+    spread = float(gray.std())
+    if spread < 46.0:
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    else:
+        binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                       cv2.THRESH_BINARY, block, 12)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+    binary[:2, :] = 255
+    binary[-2:, :] = 255
+    binary[:, :2] = 255
+    binary[:, -2:] = 255
+    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
 
+def document_enhance(img):
+    return scan_binarize(warp_paper(img))
 def blur_report(img):
     variance = float(cv2.Laplacian(to_gray(img), cv2.CV_64F).var())
     verdict = "sharp" if variance >= 100.0 else "blurry"
@@ -179,115 +256,142 @@ def blur_report(img):
 
 
 def scratch_mask(img):
-    gray = cv2.medianBlur(to_gray(img), 5)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    top_hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-    _, mask = cv2.threshold(top_hat, 40, 255, cv2.THRESH_BINARY)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    return cv2.dilate(mask, np.ones((3, 3), np.uint8))
+    gray = to_gray(img)
+    smooth = cv2.medianBlur(gray, 5)
+    level_base = cv2.medianBlur(gray, 5).astype(np.int16)
+    delta = np.abs(gray.astype(np.int16) - level_base)
+    level, _ = cv2.threshold(delta.astype(np.uint8), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    level = max(float(level), 18.0)
+    grain = ((delta >= level).astype(np.uint8)) * 255
+    streaks = cv2.morphologyEx(smooth, cv2.MORPH_TOPHAT,
+                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+    streak_level, _ = cv2.threshold(streaks, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    streak_level = max(float(streak_level), 25.0)
+    long_marks = ((streaks >= streak_level).astype(np.uint8)) * 255
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(long_marks)
+    keep = np.zeros_like(long_marks)
+    for index in range(1, count):
+        if float(stats[index, cv2.CC_STAT_AREA]) >= 40.0:
+            keep[labels == index] = 255
+    spots = cv2.bitwise_or(grain, keep)
+    spots = cv2.dilate(spots, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    return spots
 
 
 def scratch_count(img):
     count, labels, stats, centres = cv2.connectedComponentsWithStats(scratch_mask(img))
     found = 0
     for index in range(1, count):
-        if float(stats[index, cv2.CC_STAT_AREA]) >= 25.0:
+        if float(stats[index, cv2.CC_STAT_AREA]) >= 12.0:
             found += 1
     return found
 
 
 def old_photo_restore(img):
-    denoised = cv2.fastNlMeansDenoisingColored(img, None, 7, 7, 7, 21)
-    repaired = cv2.inpaint(denoised, scratch_mask(denoised), 3, cv2.INPAINT_TELEA)
-    lab = cv2.cvtColor(repaired, cv2.COLOR_BGR2LAB)
+    mask = scratch_mask(img)
+    patch = cv2.medianBlur(img, 5)
+    cleaned = np.where(mask[:, :, None] > 0, patch, img)
+    repaired = cv2.inpaint(cleaned, mask, 5, cv2.INPAINT_NS)
+    denoised = cv2.fastNlMeansDenoisingColored(repaired, None, 7, 7, 7, 21)
+    soft = cv2.GaussianBlur(denoised, (0, 0), 1.2)
+    sharp = cv2.addWeighted(denoised, 1.45, soft, -0.45, 0)
+    lab = cv2.cvtColor(sharp, cv2.COLOR_BGR2LAB)
     lightness, a, b = cv2.split(lab)
-    lightness = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(lightness)
+    lightness = np.clip((lightness.astype(np.float32) - 128.0) * 1.06 + 128.0, 0, 255).astype(np.uint8)
     lifted = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
-    soft = cv2.GaussianBlur(lifted, (0, 0), 2)
-    sharp = cv2.addWeighted(lifted, 1.6, soft, -0.6, 0)
-    hsv = cv2.cvtColor(sharp, cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.4, 0, 255)
-    hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.05 + 6, 0, 255)
+    planes = cv2.split(lifted.astype(np.float32))
+    means = [float(plane.mean()) for plane in planes]
+    average = sum(means) / 3.0
+    balanced = cv2.merge([np.clip(plane * (average / max(mean, 1.0)), 0, 255).astype(np.uint8)
+                          for plane, mean in zip(planes, means)])
+    hsv = cv2.cvtColor(balanced, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.06, 0, 255)
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
 def fruit_skin(img):
     smooth = cv2.GaussianBlur(img, (5, 5), 0)
     hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
-    skin = ((hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 35)).astype(np.uint8) * 255
-    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    return cv2.morphologyEx(skin, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    level = float(np.median(hsv[:, :, 2][hsv[:, :, 1] > 85]))
+    skin = ((hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 0.6 * level)).astype(np.uint8) * 255
+    skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return skin
 
 
 def fruit_mask(img):
     height, width = img.shape[:2]
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
     skin = fruit_skin(img)
     count, labels, stats, centres = cv2.connectedComponentsWithStats(skin)
-    keep = np.zeros_like(skin)
+    body = np.zeros_like(skin)
     for index in range(1, count):
-        if float(stats[index, cv2.CC_STAT_AREA]) >= 0.002 * height * width:
-            keep[labels == index] = 255
-    filled = keep.copy()
-    pad = np.zeros((height + 2, width + 2), np.uint8)
-    cv2.floodFill(filled, pad, (0, 0), 255)
-    body = cv2.bitwise_or(keep, cv2.bitwise_not(filled))
-    return cv2.morphologyEx(body, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        if float(stats[index, cv2.CC_STAT_AREA]) >= 0.012 * height * width:
+            body[labels == index] = 255
+    holes = (body == 0).astype(np.uint8)
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(holes)
+    filled = body.copy()
+    for index in range(1, count):
+        left = stats[index, cv2.CC_STAT_LEFT]
+        top = stats[index, cv2.CC_STAT_TOP]
+        wide = stats[index, cv2.CC_STAT_WIDTH]
+        high = stats[index, cv2.CC_STAT_HEIGHT]
+        if left <= 0 or top <= 0 or left + wide >= width or top + high >= height:
+            continue
+        patch = labels == index
+        if float(hsv[:, :, 2][patch].mean()) < 0.78 * float(np.median(hsv[:, :, 2][skin > 0])):
+            continue
+        filled[patch] = 255
+    return filled
 
 
 def fruit_damage(img):
     height, width = img.shape[:2]
     scale = min(height, width)
+    lab = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV).astype(np.float32)
+    lightness = lab[:, :, 0]
+    left = lab[:, :, 1] - 128.0
+    right = lab[:, :, 2] - 128.0
+    chroma = np.sqrt(left * left + right * right)
+    purity = chroma / np.maximum(lightness, 1.0)
     mask = fruit_mask(img)
-    if int(mask.sum()) == 0:
+    body = mask > 0
+    if int(body.sum()) == 0:
+        body = np.ones((height, width), bool)
         mask = np.full((height, width), 255, np.uint8)
-    body_area = float((mask > 0).sum())
-    depth = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
-    inside = depth > max(6.0, 0.03 * scale)
-    smooth = cv2.GaussianBlur(img, (7, 7), 0)
-    hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
-    sat = hsv[:, :, 1].astype(np.float32)
-    val = hsv[:, :, 2].astype(np.float32)
-    healthy_s = float(np.percentile(sat[inside], 85))
-    healthy_v = float(np.percentile(val[inside], 85))
-    window = max(15, int(scale * 0.18)) | 1
-    local_v = cv2.medianBlur(hsv[:, :, 2], window).astype(np.float32)
-    local_s = cv2.medianBlur(hsv[:, :, 1], window).astype(np.float32)
-    dark = (val < np.minimum(local_v * 0.78, healthy_v * 0.85)) & (sat < local_s * 0.95) & (val > 18)
-    mould = (sat < np.minimum(healthy_s * 0.62, local_s * 0.70)) & (val > 55)
-    void = (sat < 60) & ((val > 150) | (val < 70))
-    spots = (((dark | mould) & inside).astype(np.uint8)) * 255
-    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    fruit_chroma = float(np.median(chroma[body & (chroma > np.percentile(chroma[body], 60))]))
+    fruit_purity = float(np.median(purity[body & (purity > np.percentile(purity[body], 60))]))
+    fruit_light = float(np.median(lightness[body]))
+    rim = max(3, int(0.02 * scale))
+    core = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim + 1, 2 * rim + 1)))
+    colour = chroma / max(fruit_chroma, 1.0)
+    tone = purity / max(fruit_purity, 0.001)
+    mould = colour < 0.55
+    rot = (colour < 0.78) & (tone < 0.88)
+    dark = (lightness < 0.80 * fruit_light) & (tone < 0.72)
+    spots = (((mould | rot | dark) & (core > 0)).astype(np.uint8)) * 255
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     spots = cv2.morphologyEx(spots, cv2.MORPH_OPEN, disc)
-    spots = cv2.morphologyEx(spots, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
-    least = max(90.0, 0.003 * body_area)
+    spots = cv2.morphologyEx(spots, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    least = max(40.0, 0.003 * float(body.sum()))
     count, labels, stats, centres = cv2.connectedComponentsWithStats(spots)
     clean = np.zeros_like(spots)
-    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
     for index in range(1, count):
-        area = float(stats[index, cv2.CC_STAT_AREA])
-        if area < least:
-            continue
-        comp = (labels == index).astype(np.uint8)
-        ring = cv2.dilate(comp, ring_kernel) - comp
-        ring = ring > 0
-        if area < 0.20 * body_area and ring.sum() > 40 and float(void[ring].mean()) > 0.30:
-            continue
-        clean[labels == index] = 255
-    percent = 100.0 * float((clean > 0).sum()) / max(body_area, 1.0)
+        if float(stats[index, cv2.CC_STAT_AREA]) >= least:
+            clean[labels == index] = 255
+    percent = 100.0 * float((clean > 0).sum()) / max(float(body.sum()), 1.0)
     out = img.copy()
     count, labels, stats, centres = cv2.connectedComponentsWithStats(clean)
     found = 0
     for index in range(1, count):
-        left = int(stats[index, cv2.CC_STAT_LEFT])
-        top = int(stats[index, cv2.CC_STAT_TOP])
-        wide = int(stats[index, cv2.CC_STAT_WIDTH])
-        high = int(stats[index, cv2.CC_STAT_HEIGHT])
-        cv2.rectangle(out, (left, top), (left + wide, top + high), (0, 0, 255), 3)
+        spot_left = int(stats[index, cv2.CC_STAT_LEFT])
+        spot_top = int(stats[index, cv2.CC_STAT_TOP])
+        spot_wide = int(stats[index, cv2.CC_STAT_WIDTH])
+        spot_high = int(stats[index, cv2.CC_STAT_HEIGHT])
+        cv2.rectangle(out, (spot_left, spot_top), (spot_left + spot_wide, spot_top + spot_high), (0, 0, 255), 3)
         found += 1
     cv2.putText(out, "damaged %.1f%%" % percent, (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
     return out, percent, found
-
-
 def grid_buttons(parent, items, columns=2):
     box = tk.Frame(parent, bg=PANEL)
     box.pack(fill="x")
