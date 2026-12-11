@@ -195,14 +195,175 @@ def kmeans_segmentation(img, k):
     return centers[labels.flatten()].reshape(img.shape)
 
 
-def hybrid_image(low_source, high_source, cutoff):
-    if high_source.shape[:2] != low_source.shape[:2]:
-        high_source = cv2.resize(high_source, (low_source.shape[1], low_source.shape[0]))
-    sigma = max(1.0, float(cutoff))
-    low = cv2.GaussianBlur(low_source, (0, 0), sigma).astype(np.float32)
-    blurred_high = cv2.GaussianBlur(high_source, (0, 0), sigma).astype(np.float32)
-    high = high_source.astype(np.float32) - blurred_high
-    return np.clip(low + high, 0, 255).astype(np.uint8)
+def page_corners(img):
+    height, width = img.shape[:2]
+    factor = min(1.0, 900.0 / max(height, width))
+    if factor < 1.0:
+        small = cv2.resize(img, (max(1, int(width * factor)), max(1, int(height * factor))))
+    else:
+        small = img
+    gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    edges = cv2.dilate(cv2.Canny(gray, 50, 150), np.ones((3, 3), np.uint8), iterations=1)
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    least = 0.2 * gray.shape[0] * gray.shape[1]
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:10]:
+        approx = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+        if len(approx) == 4 and cv2.contourArea(approx) >= least:
+            return approx.reshape(4, 2).astype(np.float32) / factor
+    return None
+
+
+def order_corners(points):
+    ordered = np.zeros((4, 2), np.float32)
+    sums = points.sum(axis=1)
+    diffs = np.diff(points, axis=1).reshape(-1)
+    ordered[0] = points[np.argmin(sums)]
+    ordered[2] = points[np.argmax(sums)]
+    ordered[1] = points[np.argmin(diffs)]
+    ordered[3] = points[np.argmax(diffs)]
+    return ordered
+
+
+def flatten_page(img):
+    corners = page_corners(img)
+    if corners is None:
+        return img.copy()
+    top_left, top_right, bottom_right, bottom_left = order_corners(corners)
+    width = int(max(np.linalg.norm(bottom_right - bottom_left), np.linalg.norm(top_right - top_left)))
+    height = int(max(np.linalg.norm(top_right - bottom_right), np.linalg.norm(top_left - bottom_left)))
+    if width < 40 or height < 40:
+        return img.copy()
+    source = np.array([top_left, top_right, bottom_right, bottom_left], np.float32)
+    target = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], np.float32)
+    matrix = cv2.getPerspectiveTransform(source, target)
+    return cv2.warpPerspective(img, matrix, (width, height))
+
+
+def remove_shadow(img):
+    planes = []
+    for channel in cv2.split(img):
+        background = cv2.morphologyEx(channel, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+        background = cv2.GaussianBlur(background, (0, 0), 21)
+        planes.append(cv2.divide(channel, np.maximum(background, 1), scale=255))
+    return cv2.merge(planes)
+
+
+def document_enhance(img):
+    flat = remove_shadow(flatten_page(img))
+    gray = cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY)
+    gray = cv2.fastNlMeansDenoising(gray, None, 12, 7, 21)
+    gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    soft = cv2.GaussianBlur(gray, (0, 0), 1.5)
+    sharp = cv2.addWeighted(gray, 1.7, soft, -0.7, 0)
+    return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+
+
+def blur_report(img):
+    variance = float(cv2.Laplacian(to_gray(img), cv2.CV_64F).var())
+    verdict = "sharp" if variance >= 100.0 else "blurry"
+    return variance, verdict
+
+
+def scratch_mask(img):
+    gray = cv2.medianBlur(to_gray(img), 5)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    top_hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    _, mask = cv2.threshold(top_hat, 40, 255, cv2.THRESH_BINARY)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    return cv2.dilate(mask, np.ones((3, 3), np.uint8))
+
+
+def scratch_count(img):
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(scratch_mask(img))
+    found = 0
+    for index in range(1, count):
+        if float(stats[index, cv2.CC_STAT_AREA]) >= 25.0:
+            found += 1
+    return found
+
+
+def old_photo_restore(img):
+    denoised = cv2.fastNlMeansDenoisingColored(img, None, 7, 7, 7, 21)
+    repaired = cv2.inpaint(denoised, scratch_mask(denoised), 3, cv2.INPAINT_TELEA)
+    lab = cv2.cvtColor(repaired, cv2.COLOR_BGR2LAB)
+    lightness, a, b = cv2.split(lab)
+    lightness = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(lightness)
+    lifted = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
+    soft = cv2.GaussianBlur(lifted, (0, 0), 2)
+    sharp = cv2.addWeighted(lifted, 1.6, soft, -0.6, 0)
+    hsv = cv2.cvtColor(sharp, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.4, 0, 255)
+    hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.05 + 6, 0, 255)
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def touches_border(contour, width, height):
+    points = contour.reshape(-1, 2)
+    if points.size == 0:
+        return False
+    near_x = (points[:, 0] <= 2) | (points[:, 0] >= width - 3)
+    near_y = (points[:, 1] <= 2) | (points[:, 1] >= height - 3)
+    return bool(np.any(near_x | near_y))
+
+
+def fruit_mask(img):
+    height, width = img.shape[:2]
+    smooth = cv2.GaussianBlur(img, (7, 7), 0)
+    lab = cv2.cvtColor(smooth, cv2.COLOR_BGR2LAB).astype(np.float32)
+    border = np.concatenate([lab[:8].reshape(-1, 3), lab[-8:].reshape(-1, 3),
+                             lab[:, :8].reshape(-1, 3), lab[:, -8:].reshape(-1, 3)])
+    background = np.median(border, axis=0)
+    distance = np.linalg.norm(lab - background, axis=2)
+    body = (distance > 35.0).astype(np.uint8) * 255
+    body = cv2.morphologyEx(body, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
+    contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask = np.zeros((height, width), np.uint8)
+    if not contours:
+        return mask
+    free = [contour for contour in contours if not touches_border(contour, width, height)]
+    cv2.drawContours(mask, [max(free or contours, key=cv2.contourArea)], -1, 255, -1)
+    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
+
+
+def fruit_damage(img):
+    mask = fruit_mask(img)
+    if int(mask.sum()) == 0:
+        mask = np.full(img.shape[:2], 255, np.uint8)
+    inner = cv2.erode(mask, np.ones((15, 15), np.uint8))
+    if int(inner.sum()) == 0:
+        inner = mask
+    smooth = cv2.GaussianBlur(img, (7, 7), 0)
+    hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV).astype(np.float32)
+    inside = inner > 0
+    healthy = float(np.median(hsv[:, :, 2][inside]))
+    dark = hsv[:, :, 2] < max(35.0, healthy * 0.68)
+    coloured = hsv[:, :, 1] > 40
+    spots = ((dark & coloured) & inside).astype(np.uint8) * 255
+    spots = cv2.morphologyEx(spots, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    spots = cv2.morphologyEx(spots, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    fruit_area = float(inside.sum())
+    percent = 100.0 * float((spots > 0).sum()) / max(fruit_area, 1.0)
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(spots)
+    edge = cv2.boundingRect(inner)
+    out = img.copy()
+    found = 0
+    for index in range(1, count):
+        area = float(stats[index, cv2.CC_STAT_AREA])
+        if area < max(80.0, 0.003 * fruit_area):
+            continue
+        left = int(stats[index, cv2.CC_STAT_LEFT])
+        top = int(stats[index, cv2.CC_STAT_TOP])
+        wide = int(stats[index, cv2.CC_STAT_WIDTH])
+        high = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if left <= edge[0] + 3 or top <= edge[1] + 3:
+            continue
+        if left + wide >= edge[0] + edge[2] - 3 or top + high >= edge[1] + edge[3] - 3:
+            continue
+        cv2.rectangle(out, (left, top), (left + wide, top + high), (0, 0, 255), 3)
+        found += 1
+    cv2.putText(out, "damaged %.1f%%" % percent, (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+    return out, percent, found
 
 
 def grid_buttons(parent, items, columns=2):
@@ -267,7 +428,6 @@ class App:
         self.box = (0, 0)
         self.quiet = False
         self.value_labels = []
-        self.second = None
         self.seed = None
         self.grow_base = None
         self.scale = 1.0
@@ -360,16 +520,15 @@ class App:
             ("K-means", lambda: self.apply(kmeans_segmentation, int(float(self.k_value.get())))),
         ], columns=1)
 
-        section(panel, "HYBRID IMAGE (BONUS)")
-        self.second_label = tk.Label(panel, text="second image: none", bg=PANEL, fg=GREY)
-        self.second_label.pack(anchor="w")
+        section(panel, "BONUS (OUTSIDE CURRICULUM)")
         grid_buttons(panel, [
-            ("Pick second", self.pick_second),
-        ], columns=1)
-        self.cutoff = self.add_slider(panel, "Cutoff", 1, 60, 8, self.hybrid_preview, 11)
-        grid_buttons(panel, [
-            ("Hybrid", self.run_hybrid),
-        ], columns=1)
+            ("Doc scan", self.run_document),
+            ("Restore", self.run_restore),
+            ("Fruit", self.run_fruit),
+        ], columns=3)
+        self.report = tk.Label(panel, text="press a bonus button to see its report",
+                               bg=PANEL, fg=GREY, wraplength=238, justify="left")
+        self.report.pack(anchor="w")
 
         section(panel, "EDIT")
         grid_buttons(panel, [
@@ -477,12 +636,6 @@ class App:
             return
         self.show(region_growing(self.grow_base, self.seed, int(float(self.tolerance.get()))))
 
-    def hybrid_preview(self, value=None):
-        self.update_values()
-        if self.quiet or self.image is None or self.second is None:
-            return
-        self.show(hybrid_image(self.image, self.second, int(float(self.cutoff.get()))))
-
     def update_values(self):
         for slider, label, start in self.value_labels:
             label.configure(text=slider.get())
@@ -564,23 +717,37 @@ class App:
         self.grow_hint.configure(text="Region growing: seed %d, %d" % (x, y))
         self.show(self.image)
 
-    def pick_second(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff")])
-        if not path:
+    def run_document(self):
+        if self.image is None:
             return
-        img = read_image(path)
-        if img is None:
-            return
-        self.second = img
-        self.second_label.configure(text="second: " + os.path.basename(path)[:20])
-        if self.image is not None:
-            self.show(hybrid_image(self.image, self.second, int(float(self.cutoff.get()))))
+        base = self.current()
+        found = page_corners(base) is not None
+        variance, verdict = blur_report(base)
+        self.apply(document_enhance)
+        if found:
+            page = "page outline found and flattened"
+        else:
+            page = "no page outline found, shadow and contrast only"
+        self.report.configure(text="Laplacian variance %.0f: %s. %s" % (variance, verdict, page))
 
-    def run_hybrid(self):
-        if self.image is None or self.second is None:
+    def run_restore(self):
+        if self.image is None:
             return
-        self.apply(hybrid_image, self.second, int(float(self.cutoff.get())))
+        scratches = scratch_count(self.current())
+        self.apply(old_photo_restore)
+        self.report.configure(text="%d scratch area(s) repaired, contrast and colour lifted" % scratches)
+
+    def run_fruit(self):
+        if self.image is None:
+            return
+        self.history.append(self.image.copy())
+        if len(self.history) > 10:
+            self.history.pop(0)
+        self.image, percent, spots = fruit_damage(self.current())
+        self.grow_base = None
+        self.reset_sliders()
+        self.show(self.image)
+        self.report.configure(text="damaged area %.1f%% of the fruit, %d spot(s) boxed" % (percent, spots))
 
 
 if __name__ == "__main__":
