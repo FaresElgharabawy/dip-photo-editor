@@ -86,6 +86,39 @@ Finds damaged patches on a piece of fruit and boxes them.
 Because the thresholds are relative to each fruit, it works on green apples as
 well as oranges, and it does not box a specular highlight.
 
+## AI editing (Qwen)
+
+An optional panel in the filter column that generates and edits images with
+Qwen-Image-2.1-Turbo running locally through stable-diffusion.cpp.
+
+| Button | Operation |
+|---|---|
+| Text to image | a 1024x1024 image from a text prompt |
+| AI edit | the current image changed as the prompt asks, at its own aspect ratio |
+| AI multi | one image built from up to 10 reference images and a prompt |
+
+The buttons run `sd-cli` as a subprocess, so this part needs that build plus
+four model files. The defaults are:
+
+```
+C:\qwen\sd-cli.exe
+C:\qwen\models\Qwen-Image-2.1-Turbo-AD-Q4_K.gguf      diffusion model
+C:\qwen\models\qwen_image_2.1_vae_bf16.safetensors    VAE
+C:\qwen\models\Qwen3VL-8B-Instruct-Q4_K_M.gguf        text encoder
+C:\qwen\models\mmproj-Qwen3VL-8B-Instruct-F16.gguf    vision projector
+```
+
+The first three cover text to image; the vision projector is read by AI edit and
+AI multi. `SD_CLI`, `SD_MODEL`, `SD_VAE`, `SD_LLM` and `SD_VISION` override those
+paths.
+
+The panel is optional. Without `sd-cli` and the models the editor starts and
+every other filter works as before, and the AI buttons report what is missing.
+
+Qwen-Image-2.1 is released under the Qwen Research License Agreement, which
+allows non-commercial use only: research and evaluation. Using these buttons for
+anything commercial needs a separate licence from Qwen.
+
 ## Running it
 
 Python 3.10 or newer.
@@ -113,6 +146,8 @@ editor.py
 │                          document_enhance, blur_report
 ├── restore                scratch_mask, scratch_count, old_photo_restore
 ├── fruit                  fruit_skin, fruit_mask, fruit_damage
+├── ai (qwen)              sd_check, sd_command, sd_size, sd_generate,
+│                          qwen_text_to_image, qwen_edit, qwen_multi
 └── interface              App, ScrollPanel
 ```
 

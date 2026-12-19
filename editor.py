@@ -1,9 +1,14 @@
 import os
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
 
 import cv2
 import numpy as np
 import tkinter as tk
-from tkinter import filedialog, simpledialog
+from tkinter import filedialog, messagebox, simpledialog
 from PIL import Image, ImageTk
 
 BG = "#1b1c20"
@@ -421,14 +426,113 @@ def fruit_damage(img):
     return out, percent, found
 
 
-def grid_buttons(parent, items, columns=2):
+SD_CLI = os.environ.get("SD_CLI", r"C:\qwen\sd-cli.exe")
+SD_MODEL = os.environ.get("SD_MODEL", r"C:\qwen\models\Qwen-Image-2.1-Turbo-AD-Q4_K.gguf")
+SD_LLM = os.environ.get("SD_LLM", r"C:\qwen\models\Qwen3VL-8B-Instruct-Q4_K_M.gguf")
+SD_VISION = os.environ.get("SD_VISION", r"C:\qwen\models\mmproj-Qwen3VL-8B-Instruct-F16.gguf")
+SD_VAE = os.environ.get("SD_VAE", r"C:\qwen\models\qwen_image_2.1_vae_bf16.safetensors")
+SD_SIGMAS = "qwen-image-2.1-turbo"
+SD_TIMEOUT = 900
+
+
+def sd_check():
+    if not os.path.isfile(SD_CLI):
+        raise RuntimeError("sd-cli was not found at " + SD_CLI +
+                           ".\n\nSet SD_CLI to its full path, or put sd-cli.exe in C:\\qwen.")
+    missing = [path for path in (SD_MODEL, SD_LLM, SD_VAE) if not os.path.isfile(path)]
+    if missing:
+        raise RuntimeError("These model files are missing:\n\n" + "\n".join(missing) +
+                           "\n\nSet SD_MODEL, SD_LLM and SD_VAE, or put the files in C:\\qwen\\models.")
+
+
+def sd_command(prompt, references, width, height, out):
+    command = [SD_CLI,
+               "--diffusion-model", SD_MODEL,
+               "--vae", SD_VAE,
+               "--llm", SD_LLM]
+    if references:
+        command += ["--llm_vision", SD_VISION]
+    command += ["--params-backend", "te=disk,diffusion=disk,vae=cpu",
+                "--offload-to-cpu",
+                "--vae-tiling", "--vae-tile-size", "512",
+                "--cfg-scale", "1",
+                "--sampling-method", "euler",
+                "--steps", "8",
+                "--sigmas", SD_SIGMAS,
+                "-W", str(width), "-H", str(height),
+                "-p", prompt,
+                "-o", out]
+    for reference in references:
+        command += ["-r", reference]
+    return command
+
+
+def sd_size(img):
+    height, width = img.shape[:2]
+    scale = min(1.0, 1024.0 / max(height, width))
+    width = max(256, int(round(width * scale / 32.0)) * 32)
+    height = max(256, int(round(height * scale / 32.0)) * 32)
+    return width, height
+
+
+def sd_generate(prompt, images, width, height, tell):
+    sd_check()
+    folder = tempfile.mkdtemp(prefix="qwen_")
+    try:
+        references = []
+        for index, img in enumerate(images):
+            path = os.path.join(folder, "ref%d.png" % (index + 1))
+            write_image(path, img)
+            references.append(path)
+        out = os.path.join(folder, "out.png")
+        tell("running sd-cli, %d x %d" % (width, height))
+        try:
+            finished = subprocess.run(sd_command(prompt, references, width, height, out),
+                                      capture_output=True, text=True, timeout=SD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("sd-cli did not finish in " + str(SD_TIMEOUT // 60) + " minutes")
+        except OSError as error:
+            raise RuntimeError("could not start sd-cli: " + str(error))
+        if finished.returncode != 0:
+            lines = (finished.stderr or finished.stdout or "").strip().splitlines()
+            raise RuntimeError("sd-cli stopped with code " + str(finished.returncode) + ":\n" +
+                               "\n".join(lines[-8:]))
+        if not os.path.isfile(out):
+            raise RuntimeError("sd-cli finished but wrote no image")
+        result = read_image(out)
+        if result is None:
+            raise RuntimeError("sd-cli wrote a file that is not an image")
+        return result
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def qwen_text_to_image(prompt, tell):
+    return sd_generate(prompt, [], 1024, 1024, tell)
+
+
+def qwen_edit(img, prompt, tell):
+    width, height = sd_size(img)
+    return sd_generate(prompt, [img], width, height, tell)
+
+
+def qwen_multi(images, prompt, tell):
+    width, height = sd_size(images[0])
+    tell("building from %d reference images" % len(images))
+    return sd_generate(prompt, images, width, height, tell)
+
+
+def grid_buttons(parent, items, columns=2, width=11):
     box = tk.Frame(parent, bg=PANEL)
     box.pack(fill="x")
+    buttons = []
     for index, (text, command) in enumerate(items):
-        button = tk.Button(box, text=text, width=11, bg=BUTTON, fg=TEXT,
+        button = tk.Button(box, text=text, width=width, bg=BUTTON, fg=TEXT,
                            activebackground=ACCENT, activeforeground="white",
                            relief="flat", command=command)
         button.grid(row=index // columns, column=index % columns, padx=2, pady=2)
+        buttons.append(button)
+    return buttons
 
 
 def section(parent, text):
@@ -485,6 +589,8 @@ class App:
         self.value_labels = []
         self.scale = 1.0
         self.offset = (0, 0)
+        self.ai_busy = False
+        self.ai_queue = queue.Queue()
         self.build_window()
 
     def build_window(self):
@@ -549,6 +655,16 @@ class App:
         self.report = tk.Label(panel, text="press an application button to see its report",
                                bg=PANEL, fg=GREY, wraplength=238, justify="left")
         self.report.pack(anchor="w")
+
+        section(panel, "AI (QWEN)")
+        self.ai_buttons = grid_buttons(panel, [
+            ("Text to image", self.run_text_to_image),
+            ("AI edit", self.run_ai_edit),
+            ("AI multi", self.run_ai_multi),
+        ], columns=1, width=18)
+        self.ai_status = tk.Label(panel, text="local Qwen-Image-2.1-Turbo through sd-cli",
+                                  bg=PANEL, fg=GREY, wraplength=238, justify="left")
+        self.ai_status.pack(anchor="w")
 
         section(panel, "EDIT")
         grid_buttons(panel, [
@@ -731,6 +847,115 @@ class App:
         self.show(self.image)
         self.report.configure(text="damaged area %.1f%% of the fruit, %d spot(s) boxed" % (percent, spots))
 
+    def start_ai(self, job, note):
+        if self.ai_busy:
+            return
+        self.ai_busy = True
+        for button in self.ai_buttons:
+            button.configure(state="disabled")
+        self.ai_status.configure(text=note)
+        threading.Thread(target=self.ai_worker, args=(job,), daemon=True).start()
+        self.root.after(200, self.ai_poll)
+
+    def ai_worker(self, job):
+        try:
+            result = job()
+        except Exception as error:
+            self.ai_queue.put(("error", str(error)))
+            return
+        self.ai_queue.put(("done", result))
+
+    def tell(self, message):
+        self.ai_queue.put(("status", message))
+
+    def ai_poll(self):
+        while True:
+            try:
+                kind, payload = self.ai_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                self.ai_status.configure(text=payload)
+                continue
+            if kind == "error":
+                self.ai_failed(payload)
+            else:
+                self.ai_done(payload)
+            return
+        if self.ai_busy:
+            self.root.after(200, self.ai_poll)
+
+    def ai_failed(self, message):
+        self.ai_busy = False
+        for button in self.ai_buttons:
+            button.configure(state="normal")
+        self.ai_status.configure(text="stopped")
+        messagebox.showerror("Qwen", message, parent=self.root)
+
+    def ai_done(self, result):
+        self.ai_busy = False
+        for button in self.ai_buttons:
+            button.configure(state="normal")
+        self.ai_status.configure(text="done - %d x %d px" % (result.shape[1], result.shape[0]))
+        if self.image is None:
+            self.original = result
+            self.image = result.copy()
+            self.history = []
+            self.name = "qwen.png"
+            self.reset_sliders()
+            self.show(self.image)
+            return
+        self.apply(lambda image: result)
+
+    def run_text_to_image(self):
+        text = simpledialog.askstring("Text to image", "Describe the image:", parent=self.root)
+        if not text:
+            return
+        try:
+            sd_check()
+        except RuntimeError as error:
+            messagebox.showerror("Qwen", str(error), parent=self.root)
+            return
+        self.start_ai(lambda: qwen_text_to_image(text, self.tell), "starting sd-cli")
+
+    def run_ai_edit(self):
+        if self.image is None:
+            self.ai_status.configure(text="open an image first")
+            return
+        text = simpledialog.askstring("AI edit", "What should change?", parent=self.root)
+        if not text:
+            return
+        try:
+            sd_check()
+        except RuntimeError as error:
+            messagebox.showerror("Qwen", str(error), parent=self.root)
+            return
+        base = self.current()
+        self.start_ai(lambda: qwen_edit(base, text, self.tell), "starting sd-cli")
+
+    def run_ai_multi(self):
+        paths = filedialog.askopenfilenames(filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff")])
+        if not paths:
+            return
+        paths = list(paths)[:10]
+        text = simpledialog.askstring("AI multi", "What should the model build from these references?",
+                                      parent=self.root)
+        if not text:
+            return
+        try:
+            sd_check()
+        except RuntimeError as error:
+            messagebox.showerror("Qwen", str(error), parent=self.root)
+            return
+        images = []
+        for path in paths:
+            img = read_image(path)
+            if img is not None:
+                images.append(img)
+        if not images:
+            self.ai_status.configure(text="could not read those files")
+            return
+        self.start_ai(lambda: qwen_multi(images, text, self.tell), "starting sd-cli")
 
 if __name__ == "__main__":
     root = tk.Tk()
