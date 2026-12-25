@@ -1,54 +1,157 @@
+import ctypes
 import os
-import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 
 import cv2
 import numpy as np
-import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog
-from PIL import Image, ImageTk
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QCursor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QRadialGradient,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
-BG = "#1b1c20"
-PANEL = "#22242a"
-BUTTON = "#33363f"
-TEXT = "#e6e6e6"
-GREY = "#8b93a1"
-ACCENT = "#4a90d9"
+# ---------------------------------------------------------------------------
+# Design Tokens
+# ---------------------------------------------------------------------------
+
+C_BG = "#0c0d11"
+C_CHROME = "#121318"
+C_PANEL = "#16181f"
+C_CARD = "#1d2028"
+C_CARD_HOVER = "#252934"
+C_CARD_ACTIVE = "#2b303d"
+C_BORDER = "#242834"
+C_BORDER_LIGHT = "#313748"
+C_TEXT = "#edf0f5"
+C_TEXT_SEC = "#98a1b2"
+C_TEXT_MUTED = "#5f687a"
+C_ACCENT = "#4f8cff"
+C_ACCENT_HOVER = "#6b9fff"
+C_ACCENT_SOFT = "#1b2842"
+C_AI_START = "#7c5cff"
+C_AI_END = "#4f8cff"
+C_SUCCESS = "#38d399"
+C_WARNING = "#f5b041"
+C_DANGER = "#f06072"
+
+IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)"
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+MAX_HISTORY = 20
+
+# ---------------------------------------------------------------------------
+# Image Processing Core
+# ---------------------------------------------------------------------------
 
 def to_gray(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-def read_image(path):
-    return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
 
-def write_image(path, img):
-    ok, buffer = cv2.imencode(os.path.splitext(path)[1], img)
-    if ok:
-        buffer.tofile(path)
+def read_image(path):
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def write_image(path, img, quality=95):
+    ext = os.path.splitext(path)[1].lower()
+    if not ext:
+        ext = ".png"
+        path = path + ext
+    params = []
+    if ext in (".jpg", ".jpeg"):
+        params = [cv2.IMWRITE_JPEG_QUALITY, int(quality)]
+    elif ext == ".webp":
+        params = [cv2.IMWRITE_WEBP_QUALITY, int(quality)]
+    ok, buffer = cv2.imencode(ext, img, params)
+    if not ok:
+        raise RuntimeError(f"Could not encode image as {ext}.")
+    buffer.tofile(path)
+
 
 def grayscale(img):
     return cv2.cvtColor(to_gray(img), cv2.COLOR_GRAY2BGR)
 
+
 def negative(img):
     return 255 - img
+
 
 def equalize(img):
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
     return cv2.cvtColor(cv2.merge([h, s, cv2.equalizeHist(v)]), cv2.COLOR_HSV2BGR)
 
+
 def median(img):
     return cv2.medianBlur(img, 3)
+
 
 def gaussian_blur(img):
     return cv2.GaussianBlur(img, (5, 5), 0)
 
+
 def sharpen(img):
     blurred = cv2.GaussianBlur(img, (0, 0), 3)
     return cv2.addWeighted(img, 1.5, blurred, -0.5, 0)
+
 
 def sobel(img):
     gray = to_gray(img)
@@ -58,6 +161,7 @@ def sobel(img):
     edges = np.clip(magnitude, 0, 255).astype(np.uint8)
     return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
 
+
 def cartoon(img):
     flat = cv2.GaussianBlur(cv2.medianBlur(img, 7), (15, 15), 0)
     edges = to_gray(sobel(flat))
@@ -66,12 +170,14 @@ def cartoon(img):
     out[edges > limit] = (20, 20, 20)
     return out
 
+
 def sketch(img):
     gray = to_gray(img)
     inverted = 255 - gray
     blurred = cv2.GaussianBlur(inverted, (21, 21), 0)
     pencil = cv2.divide(gray, 255 - blurred, scale=256)
     return cv2.cvtColor(pencil, cv2.COLOR_GRAY2BGR)
+
 
 def adjust(img, brightness, contrast, saturation, sharp_amount):
     out = cv2.convertScaleAbs(img, alpha=contrast, beta=brightness)
@@ -84,17 +190,58 @@ def adjust(img, brightness, contrast, saturation, sharp_amount):
         out = cv2.addWeighted(out, 1 + sharp_amount, blurred, -sharp_amount, 0)
     return out
 
+
 def rotate_cw(img):
     return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+
 
 def rotate_ccw(img):
     return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
+
 def flip_h(img):
     return cv2.flip(img, 1)
 
+
 def flip_v(img):
     return cv2.flip(img, 0)
+
+
+FILTERS = [
+    ("Grayscale", grayscale, "Colour to grey"),
+    ("Negative", negative, "Invert tones"),
+    ("Equalize", equalize, "Boost contrast"),
+    ("Median", median, "Remove speckles"),
+    ("Blur", gaussian_blur, "5x5 Gaussian"),
+    ("Sharpen", sharpen, "Unsharp mask"),
+    ("Edges", sobel, "Sobel gradient"),
+    ("Cartoon", cartoon, "Flat ink style"),
+    ("Sketch", sketch, "Pencil drawing"),
+]
+
+
+def downscale_max(img, max_dim):
+    h, w = img.shape[:2]
+    if max(h, w) <= max_dim:
+        return img
+    scale = max_dim / float(max(h, w))
+    return cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+
+
+def bgr_to_qimage(img):
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    rgb = np.ascontiguousarray(rgb)
+    h, w, ch = rgb.shape
+    return QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+
+
+def bgr_to_pixmap(img):
+    return QPixmap.fromImage(bgr_to_qimage(img))
+
+
+# ---------------------------------------------------------------------------
+# Local Qwen AI Backend (sd-cli)
+# ---------------------------------------------------------------------------
 
 SD_CLI = os.environ.get("SD_CLI", r"C:\qwen\sd-cli.exe")
 SD_MODEL = os.environ.get("SD_MODEL", r"C:\qwen\models\Qwen-Image-2.1-Turbo-AD-Q4_K.gguf")
@@ -104,35 +251,58 @@ SD_VAE = os.environ.get("SD_VAE", r"C:\qwen\models\qwen_image_2.1_vae_bf16.safet
 SD_SIGMAS = "qwen-image-2.1-turbo"
 SD_TIMEOUT = 900
 
+
+def sd_status_summary():
+    items = [
+        ("sd-cli.exe", SD_CLI, os.path.isfile(SD_CLI)),
+        ("Diffusion model", SD_MODEL, os.path.isfile(SD_MODEL)),
+        ("LLM encoder", SD_LLM, os.path.isfile(SD_LLM)),
+        ("Vision projector", SD_VISION, os.path.isfile(SD_VISION)),
+        ("VAE", SD_VAE, os.path.isfile(SD_VAE)),
+    ]
+    ready = items[0][2] and items[1][2] and items[2][2] and items[4][2]
+    return ready, items
+
+
 def sd_check():
     if not os.path.isfile(SD_CLI):
-        raise RuntimeError("sd-cli was not found at " + SD_CLI +
-                           ".\n\nSet SD_CLI to its full path, or put sd-cli.exe in C:\\qwen.")
+        raise RuntimeError(
+            "sd-cli was not found at " + SD_CLI +
+            ".\n\nSet SD_CLI to its full path, or put sd-cli.exe in C:\\qwen."
+        )
     missing = [path for path in (SD_MODEL, SD_LLM, SD_VAE) if not os.path.isfile(path)]
     if missing:
-        raise RuntimeError("These model files are missing:\n\n" + "\n".join(missing) +
-                           "\n\nSet SD_MODEL, SD_LLM and SD_VAE, or put the files in C:\\qwen\\models.")
+        raise RuntimeError(
+            "These model files are missing:\n\n" + "\n".join(missing) +
+            "\n\nSet SD_MODEL, SD_LLM and SD_VAE, or put the files in C:\\qwen\\models."
+        )
+
 
 def sd_command(prompt, references, width, height, out):
-    command = [SD_CLI,
-               "--diffusion-model", SD_MODEL,
-               "--vae", SD_VAE,
-               "--llm", SD_LLM]
+    command = [
+        SD_CLI,
+        "--diffusion-model", SD_MODEL,
+        "--vae", SD_VAE,
+        "--llm", SD_LLM,
+    ]
     if references:
         command += ["--llm_vision", SD_VISION]
-    command += ["--params-backend", "te=disk,diffusion=disk,vae=cpu",
-                "--offload-to-cpu",
-                "--vae-tiling", "--vae-tile-size", "512",
-                "--cfg-scale", "1",
-                "--sampling-method", "euler",
-                "--steps", "8",
-                "--sigmas", SD_SIGMAS,
-                "-W", str(width), "-H", str(height),
-                "-p", prompt,
-                "-o", out]
+    command += [
+        "--params-backend", "te=disk,diffusion=disk,vae=cpu",
+        "--offload-to-cpu",
+        "--vae-tiling", "--vae-tile-size", "512",
+        "--cfg-scale", "1",
+        "--sampling-method", "euler",
+        "--steps", "8",
+        "--sigmas", SD_SIGMAS,
+        "-W", str(width), "-H", str(height),
+        "-p", prompt,
+        "-o", out,
+    ]
     for reference in references:
         command += ["-r", reference]
     return command
+
 
 def sd_size(img):
     height, width = img.shape[:2]
@@ -141,28 +311,47 @@ def sd_size(img):
     height = max(256, int(round(height * scale / 32.0)) * 32)
     return width, height
 
-def sd_generate(prompt, images, width, height, tell):
+
+def sd_generate(prompt, images, width, height, tell, cancel_event=None, proc_holder=None):
     sd_check()
     folder = tempfile.mkdtemp(prefix="qwen_")
     try:
         references = []
         for index, img in enumerate(images):
-            path = os.path.join(folder, "ref%d.png" % (index + 1))
+            path = os.path.join(folder, f"ref{index + 1}.png")
             write_image(path, img)
             references.append(path)
         out = os.path.join(folder, "out.png")
-        tell("running sd-cli, %d x %d" % (width, height))
+        tell(f"Running sd-cli · {width} × {height}")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         try:
-            finished = subprocess.run(sd_command(prompt, references, width, height, out),
-                                      capture_output=True, text=True, timeout=SD_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("sd-cli did not finish in " + str(SD_TIMEOUT // 60) + " minutes")
+            proc = subprocess.Popen(
+                sd_command(prompt, references, width, height, out),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=flags,
+            )
+            if proc_holder is not None:
+                proc_holder["proc"] = proc
         except OSError as error:
-            raise RuntimeError("could not start sd-cli: " + str(error))
-        if finished.returncode != 0:
-            lines = (finished.stderr or finished.stdout or "").strip().splitlines()
-            raise RuntimeError("sd-cli stopped with code " + str(finished.returncode) + ":\n" +
-                               "\n".join(lines[-8:]))
+            raise RuntimeError("Could not start sd-cli: " + str(error))
+
+        try:
+            stdout, stderr = proc.communicate(timeout=SD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise RuntimeError(f"sd-cli did not finish in {SD_TIMEOUT // 60} minutes")
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("__CANCELLED__")
+
+        if proc.returncode != 0:
+            lines = (stderr or stdout or "").strip().splitlines()
+            raise RuntimeError(
+                f"sd-cli stopped with code {proc.returncode}:\n" + "\n".join(lines[-8:])
+            )
         if not os.path.isfile(out):
             raise RuntimeError("sd-cli finished but wrote no image")
         result = read_image(out)
@@ -170,403 +359,2695 @@ def sd_generate(prompt, images, width, height, tell):
             raise RuntimeError("sd-cli wrote a file that is not an image")
         return result
     finally:
+        if proc_holder is not None:
+            proc_holder["proc"] = None
         shutil.rmtree(folder, ignore_errors=True)
 
-def qwen_text_to_image(prompt, tell):
-    return sd_generate(prompt, [], 1024, 1024, tell)
 
-def qwen_edit(img, prompt, tell):
-    width, height = sd_size(img)
-    return sd_generate(prompt, [img], width, height, tell)
+# ---------------------------------------------------------------------------
+# Crisp Vector Icons (QPainter — HiDPI safe, zero external assets)
+# ---------------------------------------------------------------------------
 
-def qwen_multi(images, prompt, tell):
-    width, height = sd_size(images[0])
-    tell("building from %d reference images" % len(images))
-    return sd_generate(prompt, images, width, height, tell)
+def draw_icon(name, color=C_TEXT, size=20):
+    pm = QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
 
-def grid_buttons(parent, items, columns=2, width=11):
-    box = tk.Frame(parent, bg=PANEL)
-    box.pack(fill="x")
-    buttons = []
-    for index, (text, command) in enumerate(items):
-        button = tk.Button(box, text=text, width=width, bg=BUTTON, fg=TEXT,
-                           activebackground=ACCENT, activeforeground="white",
-                           relief="flat", command=command)
-        button.grid(row=index // columns, column=index % columns, padx=2, pady=2)
-        buttons.append(button)
-    return buttons
+    s = size
+    m = s * 0.18
+    c = s * 0.5
 
-def section(parent, text):
-    tk.Label(parent, text=text, bg=PANEL, fg=GREY,
-             font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(10, 2))
+    if name == "logo":
+        grad = QLinearGradient(0, 0, s, s)
+        grad.setColorAt(0.0, QColor(C_AI_START))
+        grad.setColorAt(1.0, QColor(C_AI_END))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.28, s * 0.28)
+        p.setPen(QPen(QColor("#ffffff"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(c, c), s * 0.22, s * 0.22)
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QPointF(c + s * 0.17, c - s * 0.17), s * 0.05, s * 0.05)
 
-class ScrollPanel(tk.Frame):
+    elif name == "adjust":
+        for i, x_ratio in enumerate((0.28, 0.5, 0.72)):
+            x = s * x_ratio
+            p.drawLine(QPointF(x, s * 0.2), QPointF(x, s * 0.8))
+            y_pos = (0.36, 0.62, 0.42)[i] * s
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(x, y_pos), s * 0.09, s * 0.09)
+            p.setBrush(Qt.BrushStyle.NoBrush)
 
-    def __init__(self, parent, width):
-        super().__init__(parent, bg=PANEL)
-        self.canvas = tk.Canvas(self, bg=PANEL, highlightthickness=0, width=width)
-        self.bar = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self.bar.set)
-        self.bar.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.inner = tk.Frame(self.canvas, bg=PANEL, padx=10, pady=10)
-        self.window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.inner.bind("<Configure>", self.fit_height)
-        self.canvas.bind("<Configure>", self.fit_width)
-        for widget in (self.canvas, self.inner):
-            widget.bind("<MouseWheel>", self.scroll)
-            widget.bind("<Button-4>", self.scroll)
-            widget.bind("<Button-5>", self.scroll)
+    elif name == "filters":
+        # 3 overlapping sparkle/circle rings
+        p.drawEllipse(QPointF(c, s * 0.37), s * 0.2, s * 0.2)
+        p.drawEllipse(QPointF(s * 0.37, s * 0.60), s * 0.2, s * 0.2)
+        p.drawEllipse(QPointF(s * 0.63, s * 0.60), s * 0.2, s * 0.2)
 
-    def fit_height(self, event):
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+    elif name == "edit":
+        p.drawLine(QPointF(s * 0.32, s * 0.18), QPointF(s * 0.32, s * 0.68))
+        p.drawLine(QPointF(s * 0.32, s * 0.68), QPointF(s * 0.82, s * 0.68))
+        p.drawLine(QPointF(s * 0.18, s * 0.32), QPointF(s * 0.68, s * 0.32))
+        p.drawLine(QPointF(s * 0.68, s * 0.32), QPointF(s * 0.68, s * 0.82))
 
-    def fit_width(self, event):
-        self.canvas.itemconfigure(self.window, width=event.width)
+    elif name == "ai":
+        path = QPainterPath()
+        pts = [
+            (c, s * 0.14), (c + s * 0.09, c - s * 0.09),
+            (s * 0.86, c), (c + s * 0.09, c + s * 0.09),
+            (c, s * 0.86), (c - s * 0.09, c + s * 0.09),
+            (s * 0.14, c), (c - s * 0.09, c - s * 0.09),
+        ]
+        path.moveTo(*pts[0])
+        for x, y in pts[1:]:
+            path.lineTo(x, y)
+        path.closeSubpath()
+        p.setBrush(QColor(color))
+        p.drawPath(path)
+        p.setPen(QPen(QColor(color), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        sx, sy = s * 0.78, s * 0.23
+        p.drawLine(QPointF(sx - 2, sy), QPointF(sx + 2, sy))
+        p.drawLine(QPointF(sx, sy - 2), QPointF(sx, sy + 2))
 
-    def scroll(self, event):
-        if getattr(event, "num", None) == 4:
-            step = -1
-        elif getattr(event, "num", None) == 5:
-            step = 1
+    elif name == "open":
+        path = QPainterPath()
+        path.moveTo(m, s * 0.32)
+        path.lineTo(s * 0.42, s * 0.32)
+        path.lineTo(s * 0.50, s * 0.40)
+        path.lineTo(s - m, s * 0.40)
+        path.lineTo(s - m, s * 0.78)
+        path.lineTo(m, s * 0.78)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "export":
+        p.drawLine(QPointF(c, s * 0.20), QPointF(c, s * 0.62))
+        p.drawLine(QPointF(c - s * 0.16, s * 0.46), QPointF(c, s * 0.62))
+        p.drawLine(QPointF(c + s * 0.16, s * 0.46), QPointF(c, s * 0.62))
+        path = QPainterPath()
+        path.moveTo(s * 0.22, s * 0.66)
+        path.lineTo(s * 0.22, s * 0.80)
+        path.lineTo(s * 0.78, s * 0.80)
+        path.lineTo(s * 0.78, s * 0.66)
+        p.drawPath(path)
+
+    elif name == "undo":
+        p.drawArc(QRectF(s * 0.26, s * 0.34, s * 0.52, s * 0.44), 0 * 16, 155 * 16)
+        p.drawLine(QPointF(s * 0.26, s * 0.42), QPointF(s * 0.18, s * 0.26))
+        p.drawLine(QPointF(s * 0.26, s * 0.42), QPointF(s * 0.42, s * 0.38))
+
+    elif name == "redo":
+        p.drawArc(QRectF(s * 0.22, s * 0.34, s * 0.52, s * 0.44), 25 * 16, 155 * 16)
+        p.drawLine(QPointF(s * 0.74, s * 0.42), QPointF(s * 0.82, s * 0.26))
+        p.drawLine(QPointF(s * 0.74, s * 0.42), QPointF(s * 0.58, s * 0.38))
+
+    elif name == "compare":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.22, s * 0.68, s * 0.56), 2.5, 2.5)
+        p.drawLine(QPointF(c, s * 0.14), QPointF(c, s * 0.86))
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.22, s * 0.34, s * 0.56), 2, 2)
+
+    elif name == "reset":
+        p.drawArc(QRectF(s * 0.22, s * 0.22, s * 0.56, s * 0.56), 45 * 16, 290 * 16)
+        p.drawLine(QPointF(s * 0.72, s * 0.30), QPointF(s * 0.76, s * 0.16))
+        p.drawLine(QPointF(s * 0.72, s * 0.30), QPointF(s * 0.58, s * 0.30))
+
+    elif name == "rotate_l":
+        p.drawArc(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), 135 * 16, -270 * 16)
+        p.drawLine(QPointF(s * 0.28, s * 0.35), QPointF(s * 0.20, s * 0.19))
+        p.drawLine(QPointF(s * 0.28, s * 0.35), QPointF(s * 0.44, s * 0.32))
+
+    elif name == "rotate_r":
+        p.drawArc(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), 45 * 16, 270 * 16)
+        p.drawLine(QPointF(s * 0.72, s * 0.35), QPointF(s * 0.80, s * 0.19))
+        p.drawLine(QPointF(s * 0.72, s * 0.35), QPointF(s * 0.56, s * 0.32))
+
+    elif name == "flip_h":
+        p.drawLine(QPointF(c, s * 0.16), QPointF(c, s * 0.84))
+        left = QPolygonF([QPointF(s * 0.18, s * 0.30), QPointF(s * 0.40, c), QPointF(s * 0.18, s * 0.70)])
+        right = QPolygonF([QPointF(s * 0.82, s * 0.30), QPointF(s * 0.60, c), QPointF(s * 0.82, s * 0.70)])
+        p.setBrush(QColor(color))
+        p.drawPolygon(left)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(right)
+
+    elif name == "flip_v":
+        p.drawLine(QPointF(s * 0.16, c), QPointF(s * 0.84, c))
+        top = QPolygonF([QPointF(s * 0.30, s * 0.18), QPointF(c, s * 0.40), QPointF(s * 0.70, s * 0.18)])
+        bot = QPolygonF([QPointF(s * 0.30, s * 0.82), QPointF(c, s * 0.60), QPointF(s * 0.70, s * 0.82)])
+        p.setBrush(QColor(color))
+        p.drawPolygon(top)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(bot)
+
+    elif name == "image":
+        p.drawRoundedRect(QRectF(s * 0.15, s * 0.22, s * 0.70, s * 0.56), 3.0, 3.0)
+        p.drawEllipse(QPointF(s * 0.35, s * 0.40), s * 0.06, s * 0.06)
+        path = QPainterPath()
+        path.moveTo(s * 0.20, s * 0.74)
+        path.lineTo(s * 0.42, s * 0.54)
+        path.lineTo(s * 0.56, s * 0.66)
+        path.lineTo(s * 0.68, s * 0.50)
+        path.lineTo(s * 0.80, s * 0.74)
+        p.drawPath(path)
+
+    elif name == "lock":
+        p.drawRoundedRect(QRectF(s * 0.25, s * 0.46, s * 0.50, s * 0.36), 2.5, 2.5)
+        p.drawArc(QRectF(s * 0.33, s * 0.20, s * 0.34, s * 0.42), 0 * 16, 180 * 16)
+
+    elif name == "unlock":
+        p.drawRoundedRect(QRectF(s * 0.25, s * 0.46, s * 0.50, s * 0.36), 2.5, 2.5)
+        p.drawArc(QRectF(s * 0.33, s * 0.20, s * 0.34, s * 0.42), 30 * 16, 150 * 16)
+
+    elif name == "plus":
+        p.drawLine(QPointF(c, s * 0.25), QPointF(c, s * 0.75))
+        p.drawLine(QPointF(s * 0.25, c), QPointF(s * 0.75, c))
+
+    elif name == "minus":
+        p.drawLine(QPointF(s * 0.25, c), QPointF(s * 0.75, c))
+
+    elif name == "close":
+        p.drawLine(QPointF(s * 0.28, s * 0.28), QPointF(s * 0.72, s * 0.72))
+        p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.28, s * 0.72))
+
+    elif name == "check":
+        p.drawLine(QPointF(s * 0.22, s * 0.52), QPointF(s * 0.42, s * 0.72))
+        p.drawLine(QPointF(s * 0.42, s * 0.72), QPointF(s * 0.78, s * 0.30))
+
+    p.end()
+    return QIcon(pm)
+
+
+# ---------------------------------------------------------------------------
+# Custom Widgets
+# ---------------------------------------------------------------------------
+
+class SmoothSliderTrack(QWidget):
+    valueChanged = Signal(int)
+
+    def __init__(self, low, high, default=0, parent=None):
+        super().__init__(parent)
+        self.low = low
+        self.high = high
+        self.default = default
+        self._value = default
+        self._hovered = False
+        self._dragging = False
+        self.setFixedHeight(22)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+
+    def value(self):
+        return self._value
+
+    def setValue(self, val, emit=False):
+        val = max(self.low, min(self.high, int(round(val))))
+        if val != self._value:
+            self._value = val
+            self.update()
+            if emit:
+                self.valueChanged.emit(val)
+
+    def _x_to_val(self, x):
+        pad = 9
+        usable = max(1, self.width() - pad * 2)
+        ratio = max(0.0, min(1.0, (x - pad) / usable))
+        return self.low + ratio * (self.high - self.low)
+
+    def _val_to_x(self, val):
+        pad = 9
+        usable = max(1, self.width() - pad * 2)
+        ratio = (val - self.low) / float(self.high - self.low)
+        return pad + ratio * usable
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.setValue(self._x_to_val(event.position().x()), emit=True)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self.setValue(self._x_to_val(event.position().x()), emit=True)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setValue(self.default, emit=True)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        cy = self.height() / 2.0
+        pad = 9
+        track_h = 4.0
+
+        # Background track
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2a2f3c"))
+        p.drawRoundedRect(QRectF(pad, cy - track_h / 2, self.width() - pad * 2, track_h), 2, 2)
+
+        # Center tick for bipolar sliders
+        x_val = self._val_to_x(self._value)
+        if self.low < 0 < self.high:
+            x_zero = self._val_to_x(0)
+            p.setBrush(QColor("#485065"))
+            p.drawRect(QRectF(x_zero - 0.75, cy - 6, 1.5, 12))
+            left = min(x_zero, x_val)
+            width = abs(x_val - x_zero)
         else:
-            step = int(-1 * (event.delta / 120)) or -1
-        self.canvas.yview_scroll(step, "units")
+            left = pad
+            width = max(0.0, x_val - pad)
 
-class App:
+        # Filled active bar
+        if width > 0.5:
+            grad = QLinearGradient(left, cy, left + width, cy)
+            grad.setColorAt(0.0, QColor(C_AI_START if self._value < 0 else C_ACCENT))
+            grad.setColorAt(1.0, QColor(C_ACCENT_HOVER))
+            p.setBrush(grad)
+            p.drawRoundedRect(QRectF(left, cy - track_h / 2, width, track_h), 2, 2)
 
-    def __init__(self, root):
-        self.root = root
+        # Thumb glow when active/hovered
+        if self._hovered or self._dragging:
+            p.setBrush(QColor(79, 140, 255, 58))
+            p.drawEllipse(QPointF(x_val, cy), 10.5, 10.5)
+
+        # Thumb knob
+        r = 6.8 if (self._hovered or self._dragging) else 5.8
+        p.setBrush(QColor("#ffffff"))
+        p.setPen(QPen(QColor(C_ACCENT if self._value != self.default else "#5f6a82"), 1.8))
+        p.drawEllipse(QPointF(x_val, cy), r, r)
+        p.end()
+
+
+class AdjustmentSlider(QWidget):
+    valueChanged = Signal(int)
+
+    def __init__(self, label, low, high, default=0, parent=None):
+        super().__init__(parent)
+        self.default = default
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 6)
+        layout.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        self.name_label = QLabel(label)
+        self.name_label.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 12px; font-weight: 500;")
+        top.addWidget(self.name_label)
+        top.addStretch()
+
+        self.track = SmoothSliderTrack(low, high, default)
+        self.track.valueChanged.connect(self._on_change)
+
+        self.val_label = QLabel(self._fmt(default))
+        self.val_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.val_label.setStyleSheet(
+            f"color: {C_TEXT_MUTED}; font-family: 'Consolas', 'Segoe UI'; font-size: 11px; font-weight: 600;"
+        )
+        self.val_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.val_label.setToolTip("Click to reset")
+        self.val_label.mousePressEvent = lambda e: self.reset()
+        top.addWidget(self.val_label)
+        layout.addLayout(top)
+
+        layout.addWidget(self.track)
+
+    def _fmt(self, val):
+        if self.track.low < 0 and val > 0:
+            return f"+{val}"
+        return str(val)
+
+    def _on_change(self, val):
+        self._update_label(val)
+        self.valueChanged.emit(val)
+
+    def _update_label(self, val):
+        self.val_label.setText(self._fmt(val))
+        color = C_ACCENT_HOVER if val != self.default else C_TEXT_MUTED
+        self.val_label.setStyleSheet(
+            f"color: {color}; font-family: 'Consolas', 'Segoe UI'; font-size: 11px; font-weight: 600;"
+        )
+
+    def value(self):
+        return self.track.value()
+
+    def setValue(self, val, emit=False):
+        self.track.setValue(val, emit=emit)
+        self._update_label(self.track.value())
+
+    def reset(self):
+        self.setValue(self.default, emit=True)
+
+
+class HistogramWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(108)
+        self.curves = None  # (b, g, r, lum)
+        self.mean_lum = 0.0
+
+    def update_image(self, img):
+        if img is None:
+            self.curves = None
+            self.update()
+            return
+        small = downscale_max(img, 360)
+        b = cv2.calcHist([small], [0], None, [64], [0, 256]).flatten()
+        g = cv2.calcHist([small], [1], None, [64], [0, 256]).flatten()
+        r = cv2.calcHist([small], [2], None, [64], [0, 256]).flatten()
+        gray = to_gray(small)
+        lum = cv2.calcHist([gray], [0], None, [64], [0, 256]).flatten()
+        self.mean_lum = float(gray.mean())
+        peak = max(float(b.max()), float(g.max()), float(r.max()), float(lum.max()), 1.0)
+        self.curves = (b / peak, g / peak, r / peak, lum / peak)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        p.setBrush(QColor("#101218"))
+        p.setPen(QPen(QColor(C_BORDER), 1))
+        p.drawRoundedRect(rect, 10, 10)
+
+        inner = rect.adjusted(10, 24, -10, -10)
+
+        # Header text
+        p.setPen(QColor(C_TEXT_MUTED))
+        f = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.8)
+        p.setFont(f)
+        p.drawText(QRectF(12, 6, 120, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "HISTOGRAM")
+
+        if self.curves is not None:
+            p.setPen(QColor(C_TEXT_SEC))
+            p.setFont(QFont("Consolas", 8))
+            p.drawText(
+                QRectF(self.width() - 92, 6, 80, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"AVG {int(self.mean_lum)}",
+            )
+
+        # Vertical guide lines
+        p.setPen(QPen(QColor("#1d212b"), 1))
+        for q in (0.25, 0.5, 0.75):
+            gx = inner.left() + inner.width() * q
+            p.drawLine(QPointF(gx, inner.top()), QPointF(gx, inner.bottom()))
+
+        if self.curves is None:
+            p.setPen(QColor(C_TEXT_MUTED))
+            p.setFont(QFont("Segoe UI", 9))
+            p.drawText(inner, Qt.AlignmentFlag.AlignCenter, "Open an image")
+            p.end()
+            return
+
+        b, g, r, lum = self.curves
+        layers = [
+            (r, QColor(240, 96, 114, 65), QColor(240, 96, 114, 155)),
+            (g, QColor(56, 211, 153, 55), QColor(56, 211, 153, 145)),
+            (b, QColor(79, 140, 255, 65), QColor(79, 140, 255, 165)),
+            (lum, QColor(237, 240, 245, 22), QColor(237, 240, 245, 160)),
+        ]
+        n = len(lum)
+        for vals, fill, stroke in layers:
+            path = QPainterPath()
+            path.moveTo(inner.left(), inner.bottom())
+            for i, v in enumerate(vals):
+                x = inner.left() + (i / (n - 1)) * inner.width()
+                y = inner.bottom() - (v ** 0.78) * inner.height()
+                path.lineTo(x, y)
+            path.lineTo(inner.right(), inner.bottom())
+            path.closeSubpath()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fill)
+            p.drawPath(path)
+
+            line_path = QPainterPath()
+            for i, v in enumerate(vals):
+                x = inner.left() + (i / (n - 1)) * inner.width()
+                y = inner.bottom() - (v ** 0.78) * inner.height()
+                if i == 0:
+                    line_path.moveTo(x, y)
+                else:
+                    line_path.lineTo(x, y)
+            p.setPen(QPen(stroke, 1.25))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(line_path)
+
+        p.end()
+
+
+class FilterCard(QWidget):
+    clicked = Signal()
+
+    def __init__(self, name, subtitle, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.subtitle = subtitle
+        self.thumb = None
+        self._hovered = False
+        self._pressed = False
+        self.setFixedHeight(86)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"{name} — {subtitle}")
+        self.setMouseTracking(True)
+
+    def set_thumbnail(self, pixmap):
+        self.thumb = pixmap
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            was_pressed = self._pressed
+            self._pressed = False
+            self.update()
+            if was_pressed and self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        bg = C_CARD_ACTIVE if self._pressed else (C_CARD_HOVER if self._hovered else C_CARD)
+        border = C_ACCENT if self._hovered else C_BORDER
+        p.setBrush(QColor(bg))
+        p.setPen(QPen(QColor(border), 1.3 if self._hovered else 1.0))
+        p.drawRoundedRect(rect, 9, 9)
+
+        thumb_rect = QRectF(5, 5, self.width() - 10, self.height() - 28)
+        clip = QPainterPath()
+        clip.addRoundedRect(thumb_rect, 6, 6)
+        p.save()
+        p.setClipPath(clip)
+        if self.thumb is not None:
+            scaled = self.thumb.scaled(
+                int(thumb_rect.width() * 2),
+                int(thumb_rect.height() * 2),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = (scaled.width() - thumb_rect.width() * 2) / 2
+            sy = (scaled.height() - thumb_rect.height() * 2) / 2
+            p.drawPixmap(
+                thumb_rect,
+                scaled,
+                QRectF(sx, sy, thumb_rect.width() * 2, thumb_rect.height() * 2),
+            )
+        else:
+            grad = QLinearGradient(thumb_rect.topLeft(), thumb_rect.bottomRight())
+            grad.setColorAt(0.0, QColor("#1b202c"))
+            grad.setColorAt(1.0, QColor("#252a38"))
+            p.fillRect(thumb_rect, grad)
+        p.restore()
+
+        p.setPen(QColor(C_TEXT if self._hovered else C_TEXT_SEC))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        p.drawText(
+            QRectF(4, self.height() - 21, self.width() - 8, 17),
+            Qt.AlignmentFlag.AlignCenter,
+            self.name,
+        )
+        p.end()
+
+
+class RailButton(QWidget):
+    clicked = Signal()
+
+    def __init__(self, icon_name, label, parent=None):
+        super().__init__(parent)
+        self.icon_name = icon_name
+        self.label = label
+        self.active = False
+        self._hovered = False
+        self.setFixedSize(56, 56)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_active(self, active):
+        self.active = active
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(4, 3, self.width() - 8, self.height() - 6)
+        if self.active:
+            p.setBrush(QColor(C_ACCENT_SOFT))
+            p.setPen(QPen(QColor("#2c477a"), 1))
+            p.drawRoundedRect(rect, 11, 11)
+            # Active side pill
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(C_AI_START if self.icon_name == "ai" else C_ACCENT))
+            p.drawRoundedRect(QRectF(0, 15, 3, 26), 1.5, 1.5)
+        elif self._hovered:
+            p.setBrush(QColor(C_CARD))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(rect, 11, 11)
+
+        if self.active:
+            color = "#a78bfa" if self.icon_name == "ai" else C_ACCENT_HOVER
+        elif self._hovered:
+            color = C_TEXT
+        else:
+            color = C_TEXT_MUTED
+
+        icon = draw_icon(self.icon_name, color, 20)
+        icon.paint(p, QRect((self.width() - 20) // 2, 10, 20, 20))
+
+        p.setPen(QColor(color))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold if self.active else QFont.Weight.Medium))
+        p.drawText(QRectF(0, 33, self.width(), 16), Qt.AlignmentFlag.AlignCenter, self.label)
+        p.end()
+
+
+class ReferenceThumb(QWidget):
+    removed = Signal(int)
+
+    def __init__(self, index, pixmap, filename, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.pixmap = pixmap
+        self.setFixedSize(64, 64)
+        self.setToolTip(f"#{index + 1}: {filename}\nClick × to remove")
+        self._hovered = False
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            if pos.x() > self.width() - 22 and pos.y() < 22:
+                self.removed.emit(self.index)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 8, 8)
+        p.save()
+        p.setClipPath(clip)
+        scaled = self.pixmap.scaled(
+            int(rect.width() * 2),
+            int(rect.height() * 2),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        sx = (scaled.width() - rect.width() * 2) / 2
+        sy = (scaled.height() - rect.height() * 2) / 2
+        p.drawPixmap(rect, scaled, QRectF(sx, sy, rect.width() * 2, rect.height() * 2))
+        p.restore()
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(C_ACCENT if self._hovered else C_BORDER_LIGHT), 1.2))
+        p.drawRoundedRect(rect, 8, 8)
+
+        # Index badge bottom-left
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(12, 13, 17, 210))
+        p.drawRoundedRect(QRectF(5, self.height() - 20, 22, 15), 4, 4)
+        p.setPen(QColor(C_TEXT))
+        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        p.drawText(QRectF(5, self.height() - 20, 22, 15), Qt.AlignmentFlag.AlignCenter, f"#{self.index + 1}")
+
+        # Remove badge top-right
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(240, 96, 114, 230 if self._hovered else 180))
+        p.drawEllipse(QPointF(self.width() - 12, 12), 8, 8)
+        p.setPen(QPen(QColor("#ffffff"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(self.width() - 15, 9), QPointF(self.width() - 9, 15))
+        p.drawLine(QPointF(self.width() - 9, 9), QPointF(self.width() - 15, 15))
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# Interactive Studio Canvas
+# ---------------------------------------------------------------------------
+
+class ImageCanvas(QWidget):
+    fileDropped = Signal(str)
+    openRequested = Signal()
+    aiRequested = Signal()
+    zoomChanged = Signal(float)
+    compareToggled = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        self.after_pm = None
+        self.before_pm = None
+        self._last_before_ref = None
+        self.logical_size = None
+        self.zoom = 1.0
+        self.fit_mode = True
+        self.pan = QPointF(0.0, 0.0)
+        self.compare_mode = False
+        self.split_ratio = 0.5
+
+        self._panning = False
+        self._dragging_split = False
+        self._last_pos = QPointF()
+        self._space_held = False
+        self._drop_hover = False
+
+        self._build_overlays()
+
+    def _build_overlays(self):
+        # Empty state hero card
+        self.empty_card = QFrame(self)
+        self.empty_card.setObjectName("emptyCard")
+        self.empty_card.setFixedSize(410, 290)
+        el = QVBoxLayout(self.empty_card)
+        el.setContentsMargins(32, 32, 32, 28)
+        el.setSpacing(12)
+        el.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        icon_holder = QLabel()
+        icon_holder.setFixedSize(62, 62)
+        icon_holder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_holder.setPixmap(draw_icon("image", C_ACCENT_HOVER, 30).pixmap(30, 30))
+        icon_holder.setStyleSheet(
+            "background: #17223a; border: 1px solid #2b4578; border-radius: 18px;"
+        )
+        el.addWidget(icon_holder, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel("Drop an image to begin")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet(f"color: {C_TEXT}; font-size: 18px; font-weight: 700;")
+        el.addWidget(title)
+
+        sub = QLabel("Supports JPG, PNG, BMP, TIFF & WebP\nor generate something new with local Qwen AI")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 12px;")
+        el.addWidget(sub)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_open = QPushButton("Open Image")
+        btn_open.setObjectName("primaryBtn")
+        btn_open.setIcon(draw_icon("open", "#ffffff", 16))
+        btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open.clicked.connect(self.openRequested.emit)
+
+        btn_ai = QPushButton("Qwen AI")
+        btn_ai.setObjectName("aiBtn")
+        btn_ai.setIcon(draw_icon("ai", "#ffffff", 16))
+        btn_ai.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ai.clicked.connect(self.aiRequested.emit)
+
+        btn_row.addWidget(btn_open)
+        btn_row.addWidget(btn_ai)
+        el.addSpacing(4)
+        el.addLayout(btn_row)
+
+        hints = QLabel("Ctrl+O Open   ·   Ctrl+Z Undo   ·   Scroll Zoom   ·   C Compare")
+        hints.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hints.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 10px; margin-top: 6px;")
+        el.addWidget(hints)
+
+        # Bottom floating zoom/compare pill
+        self.hud = QFrame(self)
+        self.hud.setObjectName("canvasHud")
+        hl = QHBoxLayout(self.hud)
+        hl.setContentsMargins(8, 5, 8, 5)
+        hl.setSpacing(4)
+
+        self.btn_zoom_out = self._hud_btn("", draw_icon("minus", C_TEXT_SEC, 14), "Zoom out (Ctrl+-)")
+        self.btn_zoom_out.clicked.connect(lambda: self.step_zoom(1 / 1.25))
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setFixedWidth(48)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setStyleSheet(
+            f"color: {C_TEXT}; font-family: 'Consolas'; font-size: 11px; font-weight: 600;"
+        )
+        self.btn_zoom_in = self._hud_btn("", draw_icon("plus", C_TEXT_SEC, 14), "Zoom in (Ctrl++)")
+        self.btn_zoom_in.clicked.connect(lambda: self.step_zoom(1.25))
+
+        sep1 = self._hud_sep()
+        self.btn_fit = self._hud_btn("Fit", tooltip="Fit to window (Ctrl+0)")
+        self.btn_fit.clicked.connect(self.fit_to_window)
+        self.btn_100 = self._hud_btn("1:1", tooltip="Actual size (Ctrl+1)")
+        self.btn_100.clicked.connect(self.zoom_actual)
+
+        sep2 = self._hud_sep()
+        self.btn_split = self._hud_btn("Split", draw_icon("compare", C_TEXT_SEC, 14), "Before / After split (C)")
+        self.btn_split.setCheckable(True)
+        self.btn_split.clicked.connect(lambda checked: self.set_compare_mode(checked, emit=True))
+
+        for w in (self.btn_zoom_out, self.zoom_label, self.btn_zoom_in, sep1, self.btn_fit, self.btn_100, sep2, self.btn_split):
+            hl.addWidget(w)
+        self.hud.adjustSize()
+        self.hud.hide()
+
+        # Toast pill
+        self.toast = QLabel(self)
+        self.toast.setObjectName("toastPill")
+        self.toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.toast.hide()
+        self.toast_timer = QTimer(self)
+        self.toast_timer.setSingleShot(True)
+        self.toast_timer.timeout.connect(self.toast.hide)
+
+        # AI progress overlay card
+        self.ai_overlay = QFrame(self)
+        self.ai_overlay.setObjectName("aiOverlay")
+        self.ai_overlay.setFixedWidth(360)
+        al = QVBoxLayout(self.ai_overlay)
+        al.setContentsMargins(16, 12, 16, 12)
+        al.setSpacing(6)
+
+        row_top = QHBoxLayout()
+        ai_dot = QLabel()
+        ai_dot.setPixmap(draw_icon("ai", "#a78bfa", 16).pixmap(16, 16))
+        self.ai_overlay_title = QLabel("Generating with Qwen AI...")
+        self.ai_overlay_title.setStyleSheet(f"color: {C_TEXT}; font-size: 12px; font-weight: 700;")
+        self.ai_elapsed_label = QLabel("0:00")
+        self.ai_elapsed_label.setStyleSheet(
+            f"color: {C_TEXT_SEC}; font-family: 'Consolas'; font-size: 11px;"
+        )
+        row_top.addWidget(ai_dot)
+        row_top.addWidget(self.ai_overlay_title)
+        row_top.addStretch()
+        row_top.addWidget(self.ai_elapsed_label)
+        al.addLayout(row_top)
+
+        self.ai_overlay_status = QLabel("Starting sd-cli...")
+        self.ai_overlay_status.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 11px;")
+        al.addWidget(self.ai_overlay_status)
+
+        self.ai_bar = QProgressBar()
+        self.ai_bar.setRange(0, 0)
+        self.ai_bar.setFixedHeight(4)
+        self.ai_bar.setTextVisible(False)
+        self.ai_bar.setObjectName("aiProgress")
+        al.addWidget(self.ai_bar)
+        self.ai_overlay.hide()
+
+    def _hud_btn(self, text, icon=None, tooltip=""):
+        b = QPushButton(text)
+        b.setObjectName("hudBtn")
+        if icon is not None:
+            b.setIcon(icon)
+        if tooltip:
+            b.setToolTip(tooltip)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        return b
+
+    def _hud_sep(self):
+        s = QFrame()
+        s.setFixedSize(1, 16)
+        s.setStyleSheet(f"background: {C_BORDER_LIGHT};")
+        return s
+
+    def show_toast(self, message, duration=1900):
+        self.toast.setText(message)
+        self.toast.adjustSize()
+        self.toast.resize(self.toast.width() + 26, 32)
+        self._position_overlays()
+        self.toast.show()
+        self.toast.raise_()
+        self.toast_timer.start(duration)
+
+    def show_ai_overlay(self, status, elapsed_text="0:00"):
+        self.ai_overlay_status.setText(status)
+        self.ai_elapsed_label.setText(elapsed_text)
+        self._position_overlays()
+        self.ai_overlay.show()
+        self.ai_overlay.raise_()
+
+    def hide_ai_overlay(self):
+        self.ai_overlay.hide()
+
+    def _position_overlays(self):
+        cx = self.width() // 2
+        cy = self.height() // 2
+        self.empty_card.move(cx - self.empty_card.width() // 2, cy - self.empty_card.height() // 2)
+        self.hud.adjustSize()
+        self.hud.move(cx - self.hud.width() // 2, self.height() - self.hud.height() - 18)
+        self.toast.move(cx - self.toast.width() // 2, 18)
+        ai_y = self.height() - self.ai_overlay.sizeHint().height() - (68 if self.hud.isVisible() else 24)
+        self.ai_overlay.resize(360, max(82, self.ai_overlay.sizeHint().height()))
+        self.ai_overlay.move(cx - self.ai_overlay.width() // 2, ai_y)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.after_pm is not None and self.fit_mode:
+            self._recalc_fit()
+        self._position_overlays()
+
+    def set_images(self, after_img, before_img=None, reset_view=False, logical_size=None):
+        if after_img is None:
+            self.after_pm = None
+            self.before_pm = None
+            self._last_before_ref = None
+            self.logical_size = None
+            self.empty_card.show()
+            self.hud.hide()
+            self.update()
+            return
+        self.after_pm = bgr_to_pixmap(after_img)
+        if logical_size is not None:
+            self.logical_size = logical_size
+        else:
+            self.logical_size = (self.after_pm.width(), self.after_pm.height())
+        if before_img is None:
+            self.before_pm = self.after_pm
+            self._last_before_ref = None
+        elif before_img is not self._last_before_ref or reset_view:
+            self.before_pm = bgr_to_pixmap(before_img)
+            self._last_before_ref = before_img
+        self.empty_card.hide()
+        self.hud.show()
+        if reset_view or self.fit_mode:
+            self.fit_mode = True
+            self.pan = QPointF(0.0, 0.0)
+            self._recalc_fit()
+        self._position_overlays()
+        self.update()
+
+    def set_compare_mode(self, enabled, emit=False):
+        self.compare_mode = bool(enabled)
+        self.btn_split.setChecked(self.compare_mode)
+        self.update()
+        if emit:
+            self.compareToggled.emit(self.compare_mode)
+
+    def _recalc_fit(self):
+        if self.after_pm is None or self.logical_size is None:
+            return
+        pad_x, pad_y = 64, 96
+        avail_w = max(80, self.width() - pad_x)
+        avail_h = max(80, self.height() - pad_y)
+        iw, ih = self.logical_size
+        self.zoom = min(avail_w / max(1, iw), avail_h / max(1, ih))
+        self.pan = QPointF(0.0, -8.0)
+        self._sync_zoom_label()
+
+    def _sync_zoom_label(self):
+        self.zoom_label.setText(f"{int(round(self.zoom * 100))}%")
+        self.zoomChanged.emit(self.zoom)
+
+    def fit_to_window(self):
+        if self.after_pm is None:
+            return
+        self.fit_mode = True
+        self._recalc_fit()
+        self.update()
+
+    def zoom_actual(self):
+        if self.after_pm is None:
+            return
+        self.fit_mode = False
+        self.zoom = 1.0
+        self.pan = QPointF(0.0, 0.0)
+        self._sync_zoom_label()
+        self.update()
+
+    def step_zoom(self, factor, anchor=None):
+        if self.after_pm is None:
+            return
+        old_zoom = self.zoom
+        new_zoom = max(0.08, min(8.0, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-4:
+            return
+        self.fit_mode = False
+        if anchor is None:
+            anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
+        center = QPointF(self.width() / 2.0, self.height() / 2.0)
+        rel = anchor - center - self.pan
+        ratio = new_zoom / old_zoom
+        self.pan = self.pan - rel * (ratio - 1.0)
+        self.zoom = new_zoom
+        self._sync_zoom_label()
+        self.update()
+
+    def _image_rect(self):
+        if self.after_pm is None or self.logical_size is None:
+            return QRectF()
+        w = self.logical_size[0] * self.zoom
+        h = self.logical_size[1] * self.zoom
+        cx = self.width() / 2.0 + self.pan.x()
+        cy = self.height() / 2.0 + self.pan.y()
+        return QRectF(cx - w / 2.0, cy - h / 2.0, w, h)
+
+    def wheelEvent(self, event):
+        if self.after_pm is None:
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.15 if delta > 0 else 1.0 / 1.15
+        self.step_zoom(factor, event.position())
+
+    def mouseDoubleClickEvent(self, event):
+        if self.after_pm is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self.fit_mode:
+            self.zoom_actual()
+        else:
+            self.fit_to_window()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_held = True
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_held = False
+            self._panning = False
+            self.unsetCursor()
+        super().keyReleaseEvent(event)
+
+    def mousePressEvent(self, event):
+        if self.after_pm is None:
+            return
+        pos = event.position()
+        rect = self._image_rect()
+
+        if event.button() == Qt.MouseButton.LeftButton and self.compare_mode and not self._space_held:
+            split_x = rect.left() + rect.width() * self.split_ratio
+            if abs(pos.x() - split_x) < 20 or rect.contains(pos):
+                self._dragging_split = True
+                self.split_ratio = max(0.02, min(0.98, (pos.x() - rect.left()) / max(1.0, rect.width())))
+                self.update()
+                return
+
+        if event.button() == Qt.MouseButton.MiddleButton or (
+            event.button() == Qt.MouseButton.LeftButton and (self._space_held or not self.fit_mode)
+        ):
+            self._panning = True
+            self._last_pos = pos
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.after_pm is None:
+            return
+        pos = event.position()
+        if self._dragging_split:
+            rect = self._image_rect()
+            self.split_ratio = max(0.02, min(0.98, (pos.x() - rect.left()) / max(1.0, rect.width())))
+            self.update()
+            return
+        if self._panning:
+            self.pan += pos - self._last_pos
+            self._last_pos = pos
+            self.fit_mode = False
+            self.update()
+            return
+        if self.compare_mode and not self._space_held:
+            rect = self._image_rect()
+            split_x = rect.left() + rect.width() * self.split_ratio
+            if abs(pos.x() - split_x) < 12 and rect.top() <= pos.y() <= rect.bottom():
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+                return
+        if self._space_held:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging_split:
+            self._dragging_split = False
+        if self._panning:
+            self._panning = False
+            if self._space_held:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.unsetCursor()
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if os.path.splitext(url.toLocalFile())[1].lower() in IMAGE_EXTS:
+                    event.acceptProposedAction()
+                    self._drop_hover = True
+                    self.update()
+                    return
+        event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._drop_hover = False
+        self.update()
+
+    def dropEvent(self, event: QDropEvent):
+        self._drop_hover = False
+        self.update()
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if os.path.splitext(path)[1].lower() in IMAGE_EXTS:
+                self.fileDropped.emit(path)
+                break
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # Studio backdrop
+        grad = QRadialGradient(self.width() * 0.5, self.height() * 0.45, max(self.width(), self.height()) * 0.72)
+        grad.setColorAt(0.0, QColor("#151821"))
+        grad.setColorAt(1.0, QColor(C_BG))
+        p.fillRect(self.rect(), grad)
+
+        # Subtle dot grid
+        step = 26
+        p.setPen(QColor(255, 255, 255, 11))
+        for gx in range(step // 2, self.width(), step):
+            for gy in range(step // 2, self.height(), step):
+                p.drawPoint(gx, gy)
+
+        if self.after_pm is not None:
+            rect = self._image_rect()
+
+            # Layered ambient drop shadow
+            p.setPen(Qt.PenStyle.NoPen)
+            for pad, alpha in ((18, 30), (10, 45), (4, 65)):
+                p.setBrush(QColor(0, 0, 0, alpha))
+                p.drawRoundedRect(rect.adjusted(-pad, -pad + 6, pad, pad + 6), 10, 10)
+
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.zoom < 2.2)
+
+            if self.compare_mode and self.before_pm is not None:
+                split_x = rect.left() + rect.width() * self.split_ratio
+
+                # Right side: After
+                p.save()
+                p.setClipRect(QRectF(split_x, rect.top(), rect.right() - split_x, rect.height()))
+                p.drawPixmap(rect, self.after_pm, QRectF(self.after_pm.rect()))
+                p.restore()
+
+                # Left side: Before
+                p.save()
+                p.setClipRect(QRectF(rect.left(), rect.top(), split_x - rect.left(), rect.height()))
+                p.drawPixmap(rect, self.before_pm, QRectF(self.before_pm.rect()))
+                p.restore()
+
+                # Subtle border around image
+                p.setPen(QPen(QColor("#2c3242"), 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(rect)
+
+                # Divider line & handle
+                p.setPen(QPen(QColor(0, 0, 0, 140), 4))
+                p.drawLine(QPointF(split_x, rect.top()), QPointF(split_x, rect.bottom()))
+                p.setPen(QPen(QColor("#ffffff"), 1.6))
+                p.drawLine(QPointF(split_x, rect.top()), QPointF(split_x, rect.bottom()))
+
+                hy = rect.center().y()
+                p.setBrush(QColor("#141720"))
+                p.setPen(QPen(QColor(C_ACCENT_HOVER), 1.8))
+                p.drawEllipse(QPointF(split_x, hy), 15, 15)
+                p.setPen(QPen(QColor("#ffffff"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.drawLine(QPointF(split_x - 3, hy - 4), QPointF(split_x - 7, hy))
+                p.drawLine(QPointF(split_x - 7, hy), QPointF(split_x - 3, hy + 4))
+                p.drawLine(QPointF(split_x + 3, hy - 4), QPointF(split_x + 7, hy))
+                p.drawLine(QPointF(split_x + 7, hy), QPointF(split_x + 3, hy + 4))
+
+                # Floating BEFORE / AFTER badges
+                self._draw_badge(p, rect.left() + 12, rect.top() + 12, "BEFORE")
+                self._draw_badge(p, rect.right() - 68, rect.top() + 12, "AFTER", accent=True)
+            else:
+                p.drawPixmap(rect, self.after_pm, QRectF(self.after_pm.rect()))
+                p.setPen(QPen(QColor("#2c3242"), 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(rect)
+
+        # Drag-and-drop highlight overlay
+        if self._drop_hover:
+            p.setBrush(QColor(79, 140, 255, 22))
+            p.setPen(QPen(QColor(C_ACCENT_HOVER), 2.5, Qt.PenStyle.DashLine))
+            p.drawRoundedRect(self.rect().adjusted(14, 14, -14, -14), 16, 16)
+            p.setPen(QColor("#ffffff"))
+            p.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Drop image to open")
+
+        p.end()
+
+    def _draw_badge(self, p, x, y, text, accent=False):
+        r = QRectF(x, y, 56, 22)
+        p.setPen(QPen(QColor(C_ACCENT if accent else "#3a4256"), 1))
+        p.setBrush(QColor(18, 24, 38, 215) if accent else QColor(12, 13, 17, 210))
+        p.drawRoundedRect(r, 6, 6)
+        p.setPen(QColor(C_ACCENT_HOVER if accent else C_TEXT))
+        f = QFont("Segoe UI", 7, QFont.Weight.Bold)
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.8)
+        p.setFont(f)
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+
+
+# ---------------------------------------------------------------------------
+# Qwen Setup Info Dialog
+# ---------------------------------------------------------------------------
+
+class QwenStatusDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Qwen AI Model Status")
+        self.setFixedWidth(480)
+        self.setStyleSheet(f"background: {C_PANEL}; color: {C_TEXT};")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        ready, items = sd_status_summary()
+        title = QLabel("Local Qwen-Image-2.1-Turbo (sd-cli)")
+        title.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {C_TEXT};")
+        layout.addWidget(title)
+
+        sub = QLabel(
+            "All required files are detected and ready."
+            if ready
+            else "Some required files are missing. Check paths or set SD_CLI, SD_MODEL, SD_LLM, SD_VISION, SD_VAE."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f"color: {C_SUCCESS if ready else C_WARNING}; font-size: 12px;")
+        layout.addWidget(sub)
+
+        for label, path, ok in items:
+            card = QFrame()
+            card.setStyleSheet(
+                f"background: {C_CARD}; border: 1px solid {C_BORDER}; border-radius: 8px;"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 8, 12, 8)
+            cl.setSpacing(2)
+            row = QHBoxLayout()
+            name_lbl = QLabel(label)
+            name_lbl.setStyleSheet("font-size: 12px; font-weight: 600; border: none;")
+            state_lbl = QLabel("FOUND" if ok else "MISSING")
+            state_lbl.setStyleSheet(
+                f"color: {C_SUCCESS if ok else C_DANGER}; font-size: 10px; font-weight: 700; border: none;"
+            )
+            row.addWidget(name_lbl)
+            row.addStretch()
+            row.addWidget(state_lbl)
+            path_lbl = QLabel(path)
+            path_lbl.setWordWrap(True)
+            path_lbl.setStyleSheet(f"color: {C_TEXT_MUTED}; font-family: 'Consolas'; font-size: 10px; border: none;")
+            cl.addLayout(row)
+            cl.addWidget(path_lbl)
+            layout.addWidget(card)
+
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("primaryBtn")
+        close_btn.clicked.connect(self.accept)
+        layout.addSpacing(4)
+        layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+
+# ---------------------------------------------------------------------------
+# Main Application Window
+# ---------------------------------------------------------------------------
+
+def section_label(text):
+    lbl = QLabel(text)
+    lbl.setObjectName("sectionLabel")
+    return lbl
+
+
+def apply_dark_titlebar(hwnd):
+    if sys.platform != "win32":
+        return
+    try:
+        value = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            int(hwnd), 20, ctypes.byref(value), ctypes.sizeof(value)
+        )
+    except Exception:
+        pass
+
+
+class PhotoEditorWindow(QMainWindow):
+    aiStatusSignal = Signal(str)
+    aiFinishedSignal = Signal(object, str)  # (result_img_or_None, error_or_empty)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Photo Editor Studio — CSE 281")
+        self.setWindowIcon(draw_icon("logo", size=32))
+        self.resize(1280, 820)
+        self.setMinimumSize(1020, 650)
+
         self.original = None
         self.image = None
-        self.shown = None
+        self.preview_base = None
         self.history = []
-        self.name = "no image"
-        self.tk_image = None
-        self.box = (0, 0)
+        self.redo_stack = []
+        self.name = ""
         self.quiet = False
-        self.value_labels = []
-        self.scale = 1.0
-        self.offset = (0, 0)
+        self.aspect_locked = True
+        self.aspect_ratio = 1.0
+
         self.ai_busy = False
-        self.ai_queue = queue.Queue()
-        self.build_window()
+        self.ai_mode = 0  # 0=text2img, 1=edit, 2=multi
+        self.ai_start_time = 0.0
+        self.ai_cancel_event = threading.Event()
+        self.ai_proc_holder = {"proc": None}
+        self.multi_refs = []  # list of (path, img)
 
-    def build_window(self):
-        self.root.title("Photo Editor - CSE 281")
-        height = min(820, self.root.winfo_screenheight() - 120)
-        self.root.geometry("1180x%d" % height)
-        self.root.minsize(980, 620)
-        self.root.configure(bg=BG)
-        self.root.grid_rowconfigure(1, weight=1)
-        self.root.grid_columnconfigure(1, weight=1)
+        self.ai_tick_timer = QTimer(self)
+        self.ai_tick_timer.timeout.connect(self._update_ai_timer)
 
-        header = tk.Frame(self.root, bg=PANEL)
-        header.grid(row=0, column=0, columnspan=2, sticky="ew")
-        tk.Label(header, text="Photo Editor", bg=PANEL, fg=TEXT,
-                 font=("Segoe UI", 11, "bold")).pack(side="left", padx=12, pady=8)
-        self.info = tk.Label(header, text="no image", bg=PANEL, fg=GREY)
-        self.info.pack(side="right", padx=12)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(16)
+        self.preview_timer.timeout.connect(self._render_live_preview)
 
-        self.panel = ScrollPanel(self.root, 268)
-        self.panel.grid(row=1, column=0, sticky="ns")
-        panel = self.panel.inner
+        self.aiStatusSignal.connect(self._on_ai_status)
+        self.aiFinishedSignal.connect(self._on_ai_finished)
 
-        self.view = tk.Label(self.root, bg="#111111", fg=GREY, text="Open an image")
-        self.view.grid(row=1, column=1, sticky="nsew", padx=10, pady=10)
-        self.view.bind("<Configure>", self.on_resize)
+        self._build_ui()
+        self._apply_styles()
+        self._bind_shortcuts()
+        self._update_action_states()
+        self._refresh_ai_badge()
+        self._select_tab(0)
 
-        section(panel, "FILE")
-        tk.Button(panel, text="Open image", bg=BUTTON, fg=TEXT, relief="flat",
-                  command=self.open_image).pack(fill="x", pady=2)
-        save_row = tk.Frame(panel, bg=PANEL)
-        save_row.pack(fill="x")
-        tk.Button(save_row, text="Save PNG", bg=BUTTON, fg=TEXT, relief="flat",
-                  command=lambda: self.save_image("png")).pack(side="left", expand=True, fill="x", padx=(0, 2))
-        tk.Button(save_row, text="Save JPG", bg=BUTTON, fg=TEXT, relief="flat",
-                  command=lambda: self.save_image("jpg")).pack(side="left", expand=True, fill="x")
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_dark_titlebar(self.winId())
 
-        section(panel, "ADJUST (LIVE)")
-        self.brightness = self.add_slider(panel, "Brightness", -100, 100)
-        self.contrast = self.add_slider(panel, "Contrast", -100, 100)
-        self.saturation = self.add_slider(panel, "Saturation", -100, 100)
-        self.sharpness = self.add_slider(panel, "Sharpen", 0, 100)
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("rootWidget")
+        self.setCentralWidget(root)
 
-        section(panel, "FILTERS")
-        grid_buttons(panel, [
-            ("Grayscale", lambda: self.apply(grayscale)),
-            ("Negative", lambda: self.apply(negative)),
-            ("Equalize", lambda: self.apply(equalize)),
-            ("Median", lambda: self.apply(median)),
-            ("Blur", lambda: self.apply(gaussian_blur)),
-            ("Sharpen", lambda: self.apply(sharpen)),
-            ("Edges", lambda: self.apply(sobel)),
-            ("Cartoon", lambda: self.apply(cartoon)),
-            ("Sketch", lambda: self.apply(sketch)),
-        ], columns=3)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        section(panel, "AI (QWEN)")
-        self.ai_buttons = grid_buttons(panel, [
-            ("Text to image", self.run_text_to_image),
-            ("AI edit", self.run_ai_edit),
-            ("AI multi", self.run_ai_multi),
-        ], columns=1, width=18)
-        self.ai_status = tk.Label(panel, text="local Qwen-Image-2.1-Turbo through sd-cli",
-                                  bg=PANEL, fg=GREY, wraplength=238, justify="left")
-        self.ai_status.pack(anchor="w")
+        outer.addWidget(self._build_topbar())
 
-        section(panel, "EDIT")
-        grid_buttons(panel, [
-            ("Rotate left", lambda: self.apply(rotate_ccw)),
-            ("Rotate right", lambda: self.apply(rotate_cw)),
-            ("Flip H", lambda: self.apply(flip_h)),
-            ("Flip V", lambda: self.apply(flip_v)),
-            ("Resize", self.ask_resize),
-            ("Undo", self.undo),
-            ("Reset", self.reset),
-        ], columns=3)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
 
-        self.root.bind("<Control-z>", lambda event: self.undo())
+        body.addWidget(self._build_rail())
 
-    def add_slider(self, parent, text, low, high, start=0, command=None, width=10):
-        row = tk.Frame(parent, bg=PANEL)
-        row.pack(fill="x", pady=1)
+        self.canvas = ImageCanvas()
+        self.canvas.fileDropped.connect(self.load_path)
+        self.canvas.openRequested.connect(self.open_image)
+        self.canvas.aiRequested.connect(lambda: self._select_tab(3))
+        self.canvas.compareToggled.connect(self.btn_compare.setChecked)
+        body.addWidget(self.canvas, stretch=1)
 
-        tk.Label(row, text=text, bg=PANEL, fg=TEXT, width=width, anchor="w").pack(side="left")
+        body.addWidget(self._build_inspector())
+        outer.addLayout(body, stretch=1)
 
-        slider = tk.Scale(row, from_=low, to=high, orient="horizontal", showvalue=False,
-                          bg=PANEL, fg=TEXT, highlightthickness=0, troughcolor=BUTTON,
-                          sliderlength=20, width=10, command=command or self.preview)
-        slider.pack(side="left", fill="x", expand=True)
-        slider.set(start)
+        outer.addWidget(self._build_statusbar())
 
-        value = tk.Label(row, text=str(start), bg=PANEL, fg=GREY, width=4, anchor="e")
-        value.pack(side="left")
-        self.value_labels.append((slider, value, start))
-        return slider
+    def _build_topbar(self):
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        bar.setFixedHeight(54)
 
-    def open_image(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff")])
-        if not path:
+        hl = QHBoxLayout(bar)
+        hl.setContentsMargins(14, 0, 14, 0)
+        hl.setSpacing(8)
+
+        # Brand
+        logo = QLabel()
+        logo.setPixmap(draw_icon("logo", size=28).pixmap(28, 28))
+        hl.addWidget(logo)
+
+        title = QLabel("Photo Editor")
+        title.setStyleSheet(f"color: {C_TEXT}; font-size: 14px; font-weight: 700; margin-left: 2px;")
+        hl.addWidget(title)
+
+        badge = QLabel("CSE 281")
+        badge.setFixedHeight(22)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setStyleSheet(
+            f"color: {C_ACCENT_HOVER}; background: {C_ACCENT_SOFT}; border: 1px solid #2c477a; "
+            "border-radius: 5px; padding: 0px 8px; font-size: 9px; font-weight: 700;"
+        )
+        hl.addWidget(badge, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        hl.addStretch()
+
+        # Center file info pill
+        self.file_pill = QLabel("No image loaded")
+        self.file_pill.setObjectName("filePill")
+        self.file_pill.setFixedHeight(28)
+        self.file_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hl.addWidget(self.file_pill, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        hl.addStretch()
+
+        # Right toolbar controls
+        self.btn_open = QPushButton("Open")
+        self.btn_open.setObjectName("toolBtn")
+        self.btn_open.setIcon(draw_icon("open", C_TEXT, 16))
+        self.btn_open.setToolTip("Open image (Ctrl+O)")
+        self.btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open.clicked.connect(self.open_image)
+        hl.addWidget(self.btn_open)
+
+        self.btn_undo = QPushButton()
+        self.btn_undo.setObjectName("iconBtn")
+        self.btn_undo.setIcon(draw_icon("undo", C_TEXT, 16))
+        self.btn_undo.setToolTip("Undo (Ctrl+Z)")
+        self.btn_undo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_undo.clicked.connect(self.undo)
+        hl.addWidget(self.btn_undo)
+
+        self.btn_redo = QPushButton()
+        self.btn_redo.setObjectName("iconBtn")
+        self.btn_redo.setIcon(draw_icon("redo", C_TEXT, 16))
+        self.btn_redo.setToolTip("Redo (Ctrl+Y)")
+        self.btn_redo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_redo.clicked.connect(self.redo)
+        hl.addWidget(self.btn_redo)
+
+        self.btn_compare = QPushButton("Compare")
+        self.btn_compare.setObjectName("toolBtn")
+        self.btn_compare.setIcon(draw_icon("compare", C_TEXT, 16))
+        self.btn_compare.setCheckable(True)
+        self.btn_compare.setToolTip("Toggle Before / After split view (C)")
+        self.btn_compare.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_compare.clicked.connect(self._toggle_compare)
+        hl.addWidget(self.btn_compare)
+
+        self.btn_reset_top = QPushButton("Reset")
+        self.btn_reset_top.setObjectName("toolBtn")
+        self.btn_reset_top.setIcon(draw_icon("reset", C_TEXT_SEC, 16))
+        self.btn_reset_top.setToolTip("Revert to original image")
+        self.btn_reset_top.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_top.clicked.connect(self.reset_all)
+        hl.addWidget(self.btn_reset_top)
+
+        self.btn_export = QPushButton("Export ▾")
+        self.btn_export.setObjectName("primaryBtn")
+        self.btn_export.setIcon(draw_icon("export", "#ffffff", 15))
+        self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        export_menu = QMenu(self)
+        export_menu.setObjectName("darkMenu")
+        a_png = QAction("Save as PNG  (Lossless)   Ctrl+S", self)
+        a_png.triggered.connect(lambda: self.save_image("png"))
+        a_jpg = QAction("Save as JPG  (Quality 95%)   Ctrl+Shift+S", self)
+        a_jpg.triggered.connect(lambda: self.save_image("jpg"))
+        a_webp = QAction("Save as WebP  (Compact)", self)
+        a_webp.triggered.connect(lambda: self.save_image("webp"))
+        export_menu.addAction(a_png)
+        export_menu.addAction(a_jpg)
+        export_menu.addAction(a_webp)
+        self.btn_export.setMenu(export_menu)
+        hl.addWidget(self.btn_export)
+
+        return bar
+
+    def _build_rail(self):
+        rail = QFrame()
+        rail.setObjectName("toolRail")
+        rail.setFixedWidth(68)
+        vl = QVBoxLayout(rail)
+        vl.setContentsMargins(6, 12, 6, 12)
+        vl.setSpacing(6)
+        vl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        self.rail_buttons = []
+        for idx, (icon_name, label) in enumerate([
+            ("adjust", "Adjust"),
+            ("filters", "Filters"),
+            ("edit", "Edit"),
+            ("ai", "Qwen AI"),
+        ]):
+            btn = RailButton(icon_name, label)
+            btn.clicked.connect(lambda i=idx: self._select_tab(i))
+            vl.addWidget(btn)
+            self.rail_buttons.append(btn)
+
+        vl.addStretch()
+        return rail
+
+    def _build_inspector(self):
+        panel = QFrame()
+        panel.setObjectName("inspector")
+        panel.setFixedWidth(316)
+
+        vl = QVBoxLayout(panel)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(0)
+
+        # Panel header
+        hdr = QFrame()
+        hdr.setFixedHeight(44)
+        hdr.setStyleSheet(f"border-bottom: 1px solid {C_BORDER};")
+        hh = QHBoxLayout(hdr)
+        hh.setContentsMargins(16, 0, 14, 0)
+        self.inspector_title = QLabel("Adjustments")
+        self.inspector_title.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; font-weight: 700; border: none;")
+        hh.addWidget(self.inspector_title)
+        hh.addStretch()
+        self.inspector_sub = QLabel("LIVE")
+        self.inspector_sub.setStyleSheet(
+            f"color: {C_TEXT_MUTED}; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; border: none;"
+        )
+        hh.addWidget(self.inspector_sub)
+        vl.addWidget(hdr)
+
+        # Scrollable stack
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setObjectName("inspectorScroll")
+
+        self.stack = QStackedWidget()
+        self.stack.setMaximumWidth(312)
+        self.stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.stack.addWidget(self._build_adjust_tab())
+        self.stack.addWidget(self._build_filters_tab())
+        self.stack.addWidget(self._build_edit_tab())
+        self.stack.addWidget(self._build_ai_tab())
+        scroll.setWidget(self.stack)
+
+        vl.addWidget(scroll, stretch=1)
+        return panel
+
+    def _make_tab_page(self):
+        page = QWidget()
+        page.setObjectName("tabPage")
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(14, 14, 14, 16)
+        vl.setSpacing(10)
+        return page, vl
+
+    def _build_adjust_tab(self):
+        page, vl = self._make_tab_page()
+
+        self.histogram = HistogramWidget()
+        vl.addWidget(self.histogram)
+
+        vl.addSpacing(2)
+        vl.addWidget(section_label("TONE & COLOR"))
+
+        card = QFrame()
+        card.setObjectName("groupCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 12, 14, 10)
+        cl.setSpacing(6)
+
+        self.s_brightness = AdjustmentSlider("Brightness", -100, 100, 0)
+        self.s_contrast = AdjustmentSlider("Contrast", -100, 100, 0)
+        self.s_saturation = AdjustmentSlider("Saturation", -100, 100, 0)
+        self.s_sharpness = AdjustmentSlider("Sharpen", 0, 100, 0)
+        self.sliders = [self.s_brightness, self.s_contrast, self.s_saturation, self.s_sharpness]
+        for s in self.sliders:
+            s.valueChanged.connect(self._on_slider_change)
+            cl.addWidget(s)
+        vl.addWidget(card)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.btn_reset_sliders = QPushButton("Reset Sliders")
+        self.btn_reset_sliders.setObjectName("softBtn")
+        self.btn_reset_sliders.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_sliders.clicked.connect(self.reset_sliders_and_preview)
+
+        self.btn_bake = QPushButton("Apply")
+        self.btn_bake.setObjectName("primaryBtn")
+        self.btn_bake.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_bake.clicked.connect(self.bake_adjustments)
+        row.addWidget(self.btn_reset_sliders)
+        row.addWidget(self.btn_bake)
+        vl.addLayout(row)
+
+        tip = QLabel("Tip: Double-click any slider knob to zero it. Adjustments preview live before applying.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; margin-top: 2px;")
+        vl.addWidget(tip)
+
+        vl.addStretch()
+        return page
+
+    def _build_filters_tab(self):
+        page, vl = self._make_tab_page()
+        vl.addWidget(section_label("ONE-CLICK FILTERS"))
+
+        grid_wrap = QWidget()
+        grid = QGridLayout(grid_wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(7)
+
+        self.filter_cards = []
+        for idx, (name, fn, desc) in enumerate(FILTERS):
+            card = FilterCard(name, desc)
+            card.clicked.connect(lambda f=fn, n=name: self.apply_operation(f, n))
+            grid.addWidget(card, idx // 3, idx % 3)
+            self.filter_cards.append((card, fn))
+        vl.addWidget(grid_wrap)
+
+        hint = QLabel("Click any preview tile to apply it to your photo. Press Ctrl+Z anytime to step back.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; margin-top: 4px;")
+        vl.addWidget(hint)
+
+        vl.addStretch()
+        return page
+
+    def _build_edit_tab(self):
+        page, vl = self._make_tab_page()
+
+        vl.addWidget(section_label("TRANSFORM"))
+        tcard = QFrame()
+        tcard.setObjectName("groupCard")
+        tgrid = QGridLayout(tcard)
+        tgrid.setContentsMargins(10, 10, 10, 10)
+        tgrid.setSpacing(8)
+
+        transforms = [
+            ("Rotate L", "rotate_l", lambda: self.apply_operation(rotate_ccw, "Rotated left")),
+            ("Rotate R", "rotate_r", lambda: self.apply_operation(rotate_cw, "Rotated right")),
+            ("Flip H", "flip_h", lambda: self.apply_operation(flip_h, "Flipped horizontally")),
+            ("Flip V", "flip_v", lambda: self.apply_operation(flip_v, "Flipped vertically")),
+        ]
+        for i, (label, icon_name, fn) in enumerate(transforms):
+            b = QPushButton(label)
+            b.setObjectName("softBtn")
+            b.setIcon(draw_icon(icon_name, C_TEXT, 16))
+            b.setFixedHeight(36)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(fn)
+            tgrid.addWidget(b, i // 2, i % 2)
+        vl.addWidget(tcard)
+
+        vl.addWidget(section_label("RESIZE"))
+        rcard = QFrame()
+        rcard.setObjectName("groupCard")
+        rl = QVBoxLayout(rcard)
+        rl.setContentsMargins(12, 12, 12, 12)
+        rl.setSpacing(8)
+
+        dim_row = QHBoxLayout()
+        dim_row.setSpacing(6)
+
+        w_box = QVBoxLayout()
+        w_box.setSpacing(2)
+        w_lbl = QLabel("WIDTH (PX)")
+        w_lbl.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 9px; font-weight: 700; border: none;")
+        self.spin_w = QSpinBox()
+        self.spin_w.setRange(10, 16000)
+        self.spin_w.setValue(1024)
+        self.spin_w.setObjectName("dimSpin")
+        self.spin_w.valueChanged.connect(self._on_width_spin)
+        w_box.addWidget(w_lbl)
+        w_box.addWidget(self.spin_w)
+
+        self.btn_lock = QPushButton()
+        self.btn_lock.setObjectName("lockBtn")
+        self.btn_lock.setFixedSize(28, 30)
+        self.btn_lock.setCheckable(True)
+        self.btn_lock.setChecked(True)
+        self.btn_lock.setIcon(draw_icon("lock", C_ACCENT_HOVER, 14))
+        self.btn_lock.setToolTip("Lock aspect ratio")
+        self.btn_lock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lock.clicked.connect(self._toggle_aspect_lock)
+
+        h_box = QVBoxLayout()
+        h_box.setSpacing(2)
+        h_lbl = QLabel("HEIGHT (PX)")
+        h_lbl.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 9px; font-weight: 700; border: none;")
+        self.spin_h = QSpinBox()
+        self.spin_h.setRange(10, 16000)
+        self.spin_h.setValue(1024)
+        self.spin_h.setObjectName("dimSpin")
+        self.spin_h.valueChanged.connect(self._on_height_spin)
+        h_box.addWidget(h_lbl)
+        h_box.addWidget(self.spin_h)
+
+        dim_row.addLayout(w_box, stretch=1)
+        dim_row.addWidget(self.btn_lock, alignment=Qt.AlignmentFlag.AlignBottom)
+        dim_row.addLayout(h_box, stretch=1)
+        rl.addLayout(dim_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        for pct in (25, 50, 75, 150, 200):
+            pb = QPushButton(f"{pct}%")
+            pb.setObjectName("chipBtn")
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.clicked.connect(lambda _=False, p=pct: self._apply_resize_pct(p))
+            preset_row.addWidget(pb)
+        rl.addLayout(preset_row)
+
+        self.btn_resize = QPushButton("Apply Resize")
+        self.btn_resize.setObjectName("primaryBtn")
+        self.btn_resize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_resize.clicked.connect(self.apply_resize)
+        rl.addWidget(self.btn_resize)
+        vl.addWidget(rcard)
+
+        vl.addWidget(section_label("HISTORY"))
+        hrow = QHBoxLayout()
+        hrow.setSpacing(8)
+        b_undo = QPushButton("Undo")
+        b_undo.setObjectName("softBtn")
+        b_undo.setIcon(draw_icon("undo", C_TEXT, 14))
+        b_undo.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_undo.clicked.connect(self.undo)
+        b_reset = QPushButton("Reset All")
+        b_reset.setObjectName("dangerSoftBtn")
+        b_reset.setIcon(draw_icon("reset", C_DANGER, 14))
+        b_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_reset.clicked.connect(self.reset_all)
+        hrow.addWidget(b_undo)
+        hrow.addWidget(b_reset)
+        vl.addLayout(hrow)
+
+        vl.addStretch()
+        return page
+
+    def _build_ai_tab(self):
+        page, vl = self._make_tab_page()
+
+        # Readiness badge
+        self.ai_status_btn = QPushButton("Checking Qwen setup...")
+        self.ai_status_btn.setObjectName("statusPillBtn")
+        self.ai_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ai_status_btn.clicked.connect(lambda: QwenStatusDialog(self).exec())
+        vl.addWidget(self.ai_status_btn)
+
+        vl.addWidget(section_label("MODE"))
+        seg = QFrame()
+        seg.setObjectName("segmented")
+        sl = QHBoxLayout(seg)
+        sl.setContentsMargins(3, 3, 3, 3)
+        sl.setSpacing(3)
+
+        self.ai_mode_group = QButtonGroup(self)
+        self.ai_mode_group.setExclusive(True)
+        for idx, label in enumerate(("Text → Img", "AI Edit", "Multi-Ref")):
+            b = QPushButton(label)
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            if idx == 0:
+                b.setChecked(True)
+            self.ai_mode_group.addButton(b, idx)
+            sl.addWidget(b)
+        self.ai_mode_group.idClicked.connect(self._set_ai_mode)
+        vl.addWidget(seg)
+
+        self.ai_mode_desc = QLabel("Generate a fresh 1024 × 1024 image from your prompt.")
+        self.ai_mode_desc.setWordWrap(True)
+        self.ai_mode_desc.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 11px;")
+        vl.addWidget(self.ai_mode_desc)
+
+        # Multi-ref container
+        self.multi_card = QFrame()
+        self.multi_card.setObjectName("groupCard")
+        ml = QVBoxLayout(self.multi_card)
+        ml.setContentsMargins(10, 10, 10, 10)
+        ml.setSpacing(8)
+
+        mh = QHBoxLayout()
+        self.multi_count_lbl = QLabel("REFERENCES (0 / 10)")
+        self.multi_count_lbl.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 9px; font-weight: 700; border: none;")
+        mh.addWidget(self.multi_count_lbl)
+        mh.addStretch()
+        btn_clear_refs = QPushButton("Clear")
+        btn_clear_refs.setObjectName("linkBtn")
+        btn_clear_refs.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear_refs.clicked.connect(self._clear_multi_refs)
+        mh.addWidget(btn_clear_refs)
+        ml.addLayout(mh)
+
+        self.refs_grid = QGridLayout()
+        self.refs_grid.setSpacing(6)
+        self.refs_grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        ml.addLayout(self.refs_grid)
+
+        self.btn_add_refs = QPushButton("Add Reference Images")
+        self.btn_add_refs.setObjectName("softBtn")
+        self.btn_add_refs.setIcon(draw_icon("plus", C_TEXT, 14))
+        self.btn_add_refs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_refs.clicked.connect(self._add_multi_refs)
+        ml.addWidget(self.btn_add_refs)
+        self.multi_card.hide()
+        vl.addWidget(self.multi_card)
+
+        vl.addWidget(section_label("PROMPT"))
+        self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setObjectName("promptBox")
+        self.prompt_edit.setFixedHeight(118)
+        self.prompt_edit.setPlaceholderText("Describe the image you want Qwen to create...")
+        self.prompt_edit.installEventFilter(self)
+        vl.addWidget(self.prompt_edit)
+
+        self.btn_generate = QPushButton("Generate with Qwen")
+        self.btn_generate.setObjectName("aiBtn")
+        self.btn_generate.setIcon(draw_icon("ai", "#ffffff", 16))
+        self.btn_generate.setFixedHeight(40)
+        self.btn_generate.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_generate.clicked.connect(self.run_ai_job)
+        vl.addWidget(self.btn_generate)
+
+        self.btn_cancel_ai = QPushButton("Cancel Generation")
+        self.btn_cancel_ai.setObjectName("dangerSoftBtn")
+        self.btn_cancel_ai.setFixedHeight(34)
+        self.btn_cancel_ai.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel_ai.clicked.connect(self.cancel_ai_job)
+        self.btn_cancel_ai.hide()
+        vl.addWidget(self.btn_cancel_ai)
+
+        self.ai_note = QLabel("Local Qwen-Image-2.1-Turbo · Ctrl+Enter to run")
+        self.ai_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ai_note.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 10px;")
+        vl.addWidget(self.ai_note)
+
+        vl.addStretch()
+        return page
+
+    def _build_statusbar(self):
+        bar = QFrame()
+        bar.setObjectName("statusBar")
+        bar.setFixedHeight(26)
+        hl = QHBoxLayout(bar)
+        hl.setContentsMargins(14, 0, 14, 0)
+        hl.setSpacing(14)
+
+        self.status_left = QLabel("Ready — open or drop an image to start editing")
+        self.status_left.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px;")
+        hl.addWidget(self.status_left)
+
+        hl.addStretch()
+
+        self.status_history = QLabel("History: 0")
+        self.status_history.setStyleSheet(f"color: {C_TEXT_MUTED}; font-family: 'Consolas'; font-size: 10px;")
+        hl.addWidget(self.status_history)
+
+        self.status_dims = QLabel("—")
+        self.status_dims.setStyleSheet(f"color: {C_TEXT_SEC}; font-family: 'Consolas'; font-size: 10px;")
+        hl.addWidget(self.status_dims)
+
+        self.status_zoom = QLabel("—")
+        self.status_zoom.setStyleSheet(f"color: {C_TEXT_SEC}; font-family: 'Consolas'; font-size: 10px;")
+        self.canvas.zoomChanged.connect(lambda z: self.status_zoom.setText(f"{int(round(z * 100))}%"))
+        hl.addWidget(self.status_zoom)
+
+        return bar
+
+    def _apply_styles(self):
+        self.setStyleSheet(f"""
+            QWidget {{
+                font-family: 'Segoe UI', system-ui, sans-serif;
+                color: {C_TEXT};
+            }}
+            #rootWidget, #tabPage {{
+                background: {C_PANEL};
+            }}
+            #topBar {{
+                background: {C_CHROME};
+                border-bottom: 1px solid {C_BORDER};
+            }}
+            #statusBar {{
+                background: {C_CHROME};
+                border-top: 1px solid {C_BORDER};
+            }}
+            #toolRail {{
+                background: {C_CHROME};
+                border-right: 1px solid {C_BORDER};
+            }}
+            #inspector {{
+                background: {C_PANEL};
+                border-left: 1px solid {C_BORDER};
+            }}
+            #inspectorScroll, #inspectorScroll > QWidget > QWidget {{
+                background: {C_PANEL};
+            }}
+            #filePill {{
+                color: {C_TEXT_SEC};
+                background: {C_CARD};
+                border: 1px solid {C_BORDER};
+                border-radius: 7px;
+                padding: 4px 12px;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            #sectionLabel {{
+                color: {C_TEXT_MUTED};
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.9px;
+                padding-top: 4px;
+            }}
+            #groupCard {{
+                background: {C_CARD};
+                border: 1px solid {C_BORDER};
+                border-radius: 10px;
+            }}
+            #emptyCard {{
+                background: rgba(20, 22, 29, 232);
+                border: 1px solid {C_BORDER_LIGHT};
+                border-radius: 18px;
+            }}
+            #canvasHud {{
+                background: rgba(18, 20, 26, 228);
+                border: 1px solid {C_BORDER_LIGHT};
+                border-radius: 12px;
+            }}
+            #aiOverlay {{
+                background: rgba(18, 20, 28, 238);
+                border: 1px solid #4c3f8a;
+                border-radius: 12px;
+            }}
+            #toastPill {{
+                background: rgba(22, 25, 34, 240);
+                color: {C_TEXT};
+                border: 1px solid #39425a;
+                border-radius: 16px;
+                padding: 6px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#primaryBtn {{
+                background: {C_ACCENT};
+                color: #ffffff;
+                border: none;
+                border-radius: 8px;
+                padding: 7px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#primaryBtn:hover {{
+                background: {C_ACCENT_HOVER};
+            }}
+            QPushButton#primaryBtn:disabled {{
+                background: #233048;
+                color: #6b768b;
+            }}
+            QPushButton#primaryBtn::menu-indicator {{
+                width: 0px;
+            }}
+            QPushButton#aiBtn {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C_AI_START}, stop:1 {C_AI_END});
+                color: #ffffff;
+                border: none;
+                border-radius: 8px;
+                padding: 7px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#aiBtn:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8c70ff, stop:1 #639dff);
+            }}
+            QPushButton#aiBtn:disabled {{
+                background: #2a2740;
+                color: #777494;
+            }}
+            QPushButton#toolBtn, QPushButton#softBtn {{
+                background: {C_CARD};
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                border-radius: 8px;
+                padding: 6px 11px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton#toolBtn:hover, QPushButton#softBtn:hover {{
+                background: {C_CARD_HOVER};
+                border-color: {C_BORDER_LIGHT};
+            }}
+            QPushButton#toolBtn:checked {{
+                background: {C_ACCENT_SOFT};
+                border-color: {C_ACCENT};
+                color: {C_ACCENT_HOVER};
+            }}
+            QPushButton#toolBtn:disabled, QPushButton#softBtn:disabled {{
+                color: {C_TEXT_MUTED};
+                background: #171a21;
+                border-color: #20232d;
+            }}
+            QPushButton#iconBtn {{
+                background: {C_CARD};
+                border: 1px solid {C_BORDER};
+                border-radius: 8px;
+                padding: 6px;
+                min-width: 30px;
+                max-width: 30px;
+                min-height: 30px;
+                max-height: 30px;
+            }}
+            QPushButton#iconBtn:hover {{
+                background: {C_CARD_HOVER};
+                border-color: {C_BORDER_LIGHT};
+            }}
+            QPushButton#iconBtn:disabled {{
+                background: #171a21;
+                border-color: #1e212a;
+            }}
+            QPushButton#dangerSoftBtn {{
+                background: #27181d;
+                color: {C_DANGER};
+                border: 1px solid #452630;
+                border-radius: 8px;
+                padding: 6px 11px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#dangerSoftBtn:hover {{
+                background: #361f26;
+                border-color: {C_DANGER};
+            }}
+            QPushButton#hudBtn {{
+                background: transparent;
+                color: {C_TEXT_SEC};
+                border: none;
+                border-radius: 7px;
+                padding: 4px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton#hudBtn:hover {{
+                background: {C_CARD_HOVER};
+                color: {C_TEXT};
+            }}
+            QPushButton#hudBtn:checked {{
+                background: {C_ACCENT_SOFT};
+                color: {C_ACCENT_HOVER};
+            }}
+            QPushButton#chipBtn {{
+                background: #14171e;
+                color: {C_TEXT_SEC};
+                border: 1px solid {C_BORDER};
+                border-radius: 6px;
+                padding: 4px 0px;
+                font-size: 10px;
+                font-weight: 600;
+            }}
+            QPushButton#chipBtn:hover {{
+                background: {C_CARD_HOVER};
+                color: {C_TEXT};
+                border-color: {C_ACCENT};
+            }}
+            QPushButton#lockBtn {{
+                background: #14171e;
+                border: 1px solid {C_BORDER};
+                border-radius: 7px;
+            }}
+            QPushButton#lockBtn:checked {{
+                background: {C_ACCENT_SOFT};
+                border: 1px solid #2c477a;
+            }}
+            QPushButton#statusPillBtn {{
+                background: {C_CARD};
+                color: {C_TEXT_SEC};
+                border: 1px solid {C_BORDER};
+                border-radius: 8px;
+                padding: 7px 10px;
+                font-size: 11px;
+                font-weight: 600;
+                text-align: left;
+            }}
+            QPushButton#statusPillBtn:hover {{
+                border-color: {C_BORDER_LIGHT};
+                background: {C_CARD_HOVER};
+            }}
+            QPushButton#linkBtn {{
+                background: transparent;
+                color: {C_TEXT_SEC};
+                border: none;
+                font-size: 10px;
+                font-weight: 600;
+            }}
+            QPushButton#linkBtn:hover {{
+                color: {C_DANGER};
+            }}
+            #segmented {{
+                background: #101218;
+                border: 1px solid {C_BORDER};
+                border-radius: 9px;
+            }}
+            QPushButton#segBtn {{
+                background: transparent;
+                color: {C_TEXT_MUTED};
+                border: none;
+                border-radius: 6px;
+                padding: 6px 4px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton#segBtn:hover {{
+                color: {C_TEXT};
+            }}
+            QPushButton#segBtn:checked {{
+                background: {C_CARD_HOVER};
+                color: {C_TEXT};
+            }}
+            QSpinBox#dimSpin {{
+                background: #12141b;
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                border-radius: 7px;
+                padding: 5px 8px;
+                font-family: 'Consolas', monospace;
+                font-size: 12px;
+            }}
+            QSpinBox#dimSpin:focus {{
+                border-color: {C_ACCENT};
+            }}
+            QSpinBox#dimSpin::up-button, QSpinBox#dimSpin::down-button {{
+                width: 0px;
+                border: none;
+            }}
+            QPlainTextEdit#promptBox {{
+                background: #11131a;
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                border-radius: 10px;
+                padding: 10px;
+                font-size: 12px;
+                selection-background-color: {C_ACCENT};
+            }}
+            QPlainTextEdit#promptBox:focus {{
+                border-color: {C_AI_START};
+            }}
+            QProgressBar#aiProgress {{
+                background: #1e2230;
+                border: none;
+                border-radius: 2px;
+            }}
+            QProgressBar#aiProgress::chunk {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C_AI_START}, stop:1 {C_AI_END});
+                border-radius: 2px;
+            }}
+            QMenu#darkMenu {{
+                background: {C_CARD};
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER_LIGHT};
+                border-radius: 8px;
+                padding: 5px;
+            }}
+            QMenu#darkMenu::item {{
+                padding: 7px 14px;
+                border-radius: 5px;
+                font-size: 12px;
+            }}
+            QMenu#darkMenu::item:selected {{
+                background: {C_ACCENT};
+                color: #ffffff;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 7px;
+                margin: 2px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: #2b3040;
+                border-radius: 3px;
+                min-height: 28px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: #3d455a;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+        """)
+
+    def _bind_shortcuts(self):
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.open_image)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=lambda: self.save_image("png"))
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, activated=lambda: self.save_image("jpg"))
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self.undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self.redo)
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=self.canvas.fit_to_window)
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=self.canvas.zoom_actual)
+        QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self.canvas.step_zoom(1.25))
+        QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self.canvas.step_zoom(1.25))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.canvas.step_zoom(1 / 1.25))
+        QShortcut(QKeySequence("C"), self, activated=self._hotkey_compare)
+
+    def eventFilter(self, obj, event):
+        if obj is self.prompt_edit and event.type() == QEvent.Type.KeyPress:
+            if (
+                event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            ):
+                self.run_ai_job()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _hotkey_compare(self):
+        if self.focusWidget() is self.prompt_edit or self.image is None:
             return
-        img = read_image(path)
-        if img is None:
-            self.info.configure(text="could not open that file")
-            return
-        self.original = img
-        self.image = img.copy()
-        self.history = []
-        self.name = os.path.basename(path)
-        self.reset_sliders()
-        self.show(self.image)
+        self.btn_compare.setChecked(not self.btn_compare.isChecked())
+        self._toggle_compare(self.btn_compare.isChecked())
 
-    def save_image(self, extension):
+    # -----------------------------------------------------------------------
+    # Navigation & State Helpers
+    # -----------------------------------------------------------------------
+
+    def _select_tab(self, index):
+        self.stack.setCurrentIndex(index)
+        for i, btn in enumerate(self.rail_buttons):
+            btn.set_active(i == index)
+        titles = [
+            ("Adjustments", "LIVE"),
+            ("Filters", "9 PRESETS"),
+            ("Transform & Size", "EDIT"),
+            ("Qwen AI Studio", "LOCAL"),
+        ]
+        title, sub = titles[index]
+        self.inspector_title.setText(title)
+        self.inspector_sub.setText(sub)
+
+    def _set_ai_mode(self, mode):
+        self.ai_mode = mode
+        if mode == 0:
+            self.ai_mode_desc.setText("Generate a fresh 1024 × 1024 image from your prompt.")
+            self.prompt_edit.setPlaceholderText("Describe the image you want Qwen to create...")
+            self.multi_card.hide()
+            self.btn_generate.setText("Generate Image")
+        elif mode == 1:
+            self.ai_mode_desc.setText("Edit the currently open image using a text instruction.")
+            self.prompt_edit.setPlaceholderText("What should change in the image?")
+            self.multi_card.hide()
+            self.btn_generate.setText("Apply AI Edit")
+        else:
+            self.ai_mode_desc.setText("Build a new scene from up to 10 reference images. #1 sets size.")
+            self.prompt_edit.setPlaceholderText("Describe what Qwen should build from these references...")
+            self.multi_card.show()
+            self.btn_generate.setText("Generate from Refs")
+
+    def _refresh_ai_badge(self):
+        ready, items = sd_status_summary()
+        if ready:
+            self.ai_status_btn.setText("●  Qwen-Image-2.1-Turbo Ready")
+            self.ai_status_btn.setStyleSheet(
+                f"background: #12211c; color: {C_SUCCESS}; border: 1px solid #224b3c; "
+                "border-radius: 8px; padding: 7px 10px; font-size: 11px; font-weight: 600; text-align: left;"
+            )
+        else:
+            missing = sum(1 for _, _, ok in items if not ok)
+            self.ai_status_btn.setText(f"●  Setup needed ({missing} file{'s' if missing != 1 else ''} missing)")
+            self.ai_status_btn.setStyleSheet(
+                f"background: #241e12; color: {C_WARNING}; border: 1px solid #4d3d1f; "
+                "border-radius: 8px; padding: 7px 10px; font-size: 11px; font-weight: 600; text-align: left;"
+            )
+
+    def _has_slider_changes(self):
+        return any(s.value() != s.default for s in self.sliders)
+
+    def _update_action_states(self):
+        has_img = self.image is not None
+        self.btn_export.setEnabled(has_img)
+        self.btn_compare.setEnabled(has_img)
+        self.btn_reset_top.setEnabled(has_img)
+        self.btn_undo.setEnabled(bool(self.history))
+        self.btn_redo.setEnabled(bool(self.redo_stack))
+        self.btn_bake.setEnabled(has_img and self._has_slider_changes())
+        self.btn_reset_sliders.setEnabled(self._has_slider_changes())
+        self.btn_resize.setEnabled(has_img)
+        self.status_history.setText(f"History: {len(self.history)}")
+
+        if has_img:
+            h, w = self.image.shape[:2]
+            dirty = " •" if (self.history or self._has_slider_changes()) else ""
+            self.file_pill.setText(f"{self.name}{dirty}   ·   {w} × {h} px")
+            self.status_dims.setText(f"{w} × {h}")
+        else:
+            self.file_pill.setText("No image loaded")
+            self.status_dims.setText("—")
+            self.status_zoom.setText("—")
+
+    def _sync_resize_spins(self):
         if self.image is None:
             return
-        path = filedialog.asksaveasfilename(
-            defaultextension="." + extension,
-            filetypes=[(extension.upper(), "*." + extension)])
-        if path:
-            write_image(path, self.current())
-
-    def show(self, img):
-        self.shown = img
-        h, w = img.shape[:2]
-        box_w = max(self.view.winfo_width(), 320)
-        box_h = max(self.view.winfo_height(), 320)
-        scale = min(box_w / w, box_h / h, 1.0)
-        self.scale = scale
-        shown_w = max(1, int(w * scale))
-        shown_h = max(1, int(h * scale))
-        self.offset = ((box_w - shown_w) / 2.0, (box_h - shown_h) / 2.0)
-        small = cv2.resize(img, (shown_w, shown_h))
-
-        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-        self.tk_image = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.view.configure(image=self.tk_image, text="")
-        self.info.configure(text="%s - %d x %d px" % (self.name, w, h))
-
-    def on_resize(self, event):
-        if self.shown is None:
-            return
-        if abs(event.width - self.box[0]) > 30 or abs(event.height - self.box[1]) > 30:
-            self.box = (event.width, event.height)
-            self.show(self.shown)
-
-    def current(self):
-        return adjust(self.image,
-                      self.brightness.get(),
-                      (self.contrast.get() + 100) / 100,
-                      (self.saturation.get() + 100) / 100,
-                      self.sharpness.get() / 100)
-
-    def preview(self, value=None):
-        self.update_values()
-        if self.quiet or self.image is None:
-            return
-        self.show(self.current())
-
-    def update_values(self):
-        for slider, label, start in self.value_labels:
-            label.configure(text=slider.get())
-
-    def reset_sliders(self):
+        h, w = self.image.shape[:2]
+        self.aspect_ratio = w / float(max(1, h))
         self.quiet = True
-        for slider, label, start in self.value_labels:
-            slider.set(start)
+        self.spin_w.setValue(w)
+        self.spin_h.setValue(h)
         self.quiet = False
-        self.update_values()
 
-    def apply(self, func, *args):
+    def _push_history(self):
         if self.image is None:
             return
         self.history.append(self.image.copy())
-        if len(self.history) > 10:
+        if len(self.history) > MAX_HISTORY:
             self.history.pop(0)
-        self.image = func(self.current(), *args)
-        self.reset_sliders()
-        self.show(self.image)
+        self.redo_stack.clear()
+
+    def _refresh_filter_thumbnails(self):
+        if self.image is None:
+            for card, _ in self.filter_cards:
+                card.set_thumbnail(None)
+            return
+        tiny = downscale_max(self.image, 160)
+        for card, fn in self.filter_cards:
+            try:
+                out = fn(tiny)
+                card.set_thumbnail(bgr_to_pixmap(out))
+            except Exception:
+                card.set_thumbnail(None)
+
+    def _current_adjusted(self, source=None):
+        base = self.image if source is None else source
+        return adjust(
+            base,
+            self.s_brightness.value(),
+            (self.s_contrast.value() + 100) / 100.0,
+            (self.s_saturation.value() + 100) / 100.0,
+            self.s_sharpness.value() / 100.0,
+        )
+
+    def _set_active_image(self, img, reset_view=False, refresh_thumbs=True):
+        self.image = img
+        self.preview_base = downscale_max(img, 1600) if img is not None else None
+        self._sync_resize_spins()
+        if refresh_thumbs:
+            self._refresh_filter_thumbnails()
+        if img is None:
+            self.canvas.set_images(None)
+            self.histogram.update_image(None)
+        else:
+            self.canvas.set_images(img, self.original, reset_view=reset_view)
+            self.histogram.update_image(self.preview_base)
+        self._update_action_states()
+
+    # -----------------------------------------------------------------------
+    # File Operations
+    # -----------------------------------------------------------------------
+
+    def open_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open Image", "", IMAGE_FILTER)
+        if path:
+            self.load_path(path)
+
+    def load_path(self, path):
+        img = read_image(path)
+        if img is None:
+            self.canvas.show_toast("Could not open that file", 2400)
+            self.status_left.setText("Failed to open image")
+            return
+        self.original = img.copy()
+        self.history = []
+        self.redo_stack = []
+        self.name = os.path.basename(path)
+        self._reset_slider_values()
+        self.btn_compare.setChecked(False)
+        self.canvas.set_compare_mode(False)
+        self._set_active_image(img.copy(), reset_view=True)
+        self.status_left.setText(f"Opened {self.name}")
+        self.canvas.show_toast(f"Opened {self.name}")
+
+    def save_image(self, ext):
+        if self.image is None:
+            return
+        base_name = os.path.splitext(self.name)[0] or "edited"
+        filter_map = {
+            "png": "PNG Image (*.png)",
+            "jpg": "JPEG Image (*.jpg *.jpeg)",
+            "webp": "WebP Image (*.webp)",
+        }
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export as {ext.upper()}",
+            f"{base_name}.{ext}",
+            filter_map.get(ext, f"{ext.upper()} (*.{ext})"),
+        )
+        if not path:
+            return
+        try:
+            write_image(path, self._current_adjusted())
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", str(exc))
+            return
+        fname = os.path.basename(path)
+        self.status_left.setText(f"Saved {fname}")
+        self.canvas.show_toast(f"Saved {fname}")
+
+    # -----------------------------------------------------------------------
+    # Live Adjustments, Filters & Transforms
+    # -----------------------------------------------------------------------
+
+    def _reset_slider_values(self):
+        self.quiet = True
+        for s in self.sliders:
+            s.setValue(s.default, emit=False)
+        self.quiet = False
+
+    def _on_slider_change(self, _value):
+        if self.quiet or self.image is None:
+            self._update_action_states()
+            return
+        self._update_action_states()
+        self.preview_timer.start()
+
+    def _render_live_preview(self):
+        if self.image is None:
+            return
+        adjusted_preview = self._current_adjusted(self.preview_base)
+        h, w = self.image.shape[:2]
+        self.canvas.set_images(
+            adjusted_preview,
+            self.original,
+            reset_view=False,
+            logical_size=(w, h),
+        )
+        self.histogram.update_image(adjusted_preview)
+
+    def reset_sliders_and_preview(self):
+        self._reset_slider_values()
+        if self.image is not None:
+            self.canvas.set_images(self.image, self.original, reset_view=False)
+            self.histogram.update_image(self.preview_base)
+            self.canvas.show_toast("Sliders reset")
+        self._update_action_states()
+
+    def bake_adjustments(self):
+        if self.image is None or not self._has_slider_changes():
+            return
+        self._push_history()
+        baked = self._current_adjusted(self.image)
+        self._reset_slider_values()
+        self._set_active_image(baked, reset_view=False)
+        self.status_left.setText("Adjustments applied")
+        self.canvas.show_toast("Applied adjustments")
+
+    def apply_operation(self, func, label):
+        if self.image is None:
+            self.canvas.show_toast("Open an image first", 1600)
+            return
+        self._push_history()
+        result = func(self._current_adjusted(self.image))
+        self._reset_slider_values()
+        self._set_active_image(result, reset_view=False)
+        self.status_left.setText(f"Applied {label}")
+        self.canvas.show_toast(label)
 
     def undo(self):
         if not self.history:
             return
-        self.image = self.history.pop()
-        self.reset_sliders()
-        self.show(self.image)
+        self.redo_stack.append(self.image.copy())
+        img = self.history.pop()
+        self._reset_slider_values()
+        self._set_active_image(img, reset_view=False)
+        self.status_left.setText("Undid last change")
+        self.canvas.show_toast("Undid change")
 
-    def reset(self):
+    def redo(self):
+        if not self.redo_stack:
+            return
+        self.history.append(self.image.copy())
+        img = self.redo_stack.pop()
+        self._reset_slider_values()
+        self._set_active_image(img, reset_view=False)
+        self.status_left.setText("Redid change")
+        self.canvas.show_toast("Redid change")
+
+    def reset_all(self):
         if self.original is None:
             return
-        self.history = []
-        self.image = self.original.copy()
-        self.reset_sliders()
-        self.show(self.image)
+        self._push_history()
+        self._reset_slider_values()
+        self._set_active_image(self.original.copy(), reset_view=True)
+        self.status_left.setText("Reset to original image")
+        self.canvas.show_toast("Reset to original")
 
-    def ask_resize(self):
+    def _toggle_compare(self, checked):
+        self.canvas.set_compare_mode(checked)
+        self.status_left.setText("Before / After comparison active — drag divider" if checked else "Ready")
+
+    # -----------------------------------------------------------------------
+    # Resize Controls
+    # -----------------------------------------------------------------------
+
+    def _toggle_aspect_lock(self, checked):
+        self.aspect_locked = checked
+        self.btn_lock.setIcon(draw_icon("lock" if checked else "unlock", C_ACCENT_HOVER if checked else C_TEXT_MUTED, 14))
+
+    def _on_width_spin(self, val):
+        if self.quiet or not self.aspect_locked or self.image is None:
+            return
+        self.quiet = True
+        self.spin_h.setValue(max(10, int(round(val / self.aspect_ratio))))
+        self.quiet = False
+
+    def _on_height_spin(self, val):
+        if self.quiet or not self.aspect_locked or self.image is None:
+            return
+        self.quiet = True
+        self.spin_w.setValue(max(10, int(round(val * self.aspect_ratio))))
+        self.quiet = False
+
+    def _apply_resize_pct(self, pct):
         if self.image is None:
             return
-        width = simpledialog.askinteger("Resize", "New width in pixels:",
-                                        initialvalue=self.image.shape[1])
-        if not width or width < 10:
-            return
-        height = int(self.image.shape[0] * width / self.image.shape[1])
-        self.history.append(self.image.copy())
-        self.image = cv2.resize(self.current(), (width, height))
-        self.reset_sliders()
-        self.show(self.image)
+        h, w = self.image.shape[:2]
+        self.quiet = True
+        self.spin_w.setValue(max(10, int(round(w * pct / 100.0))))
+        self.spin_h.setValue(max(10, int(round(h * pct / 100.0))))
+        self.quiet = False
 
-    def start_ai(self, job, note):
-        if self.ai_busy:
-            return
-        self.ai_busy = True
-        for button in self.ai_buttons:
-            button.configure(state="disabled")
-        self.ai_status.configure(text=note)
-        threading.Thread(target=self.ai_worker, args=(job,), daemon=True).start()
-        self.root.after(200, self.ai_poll)
-
-    def ai_worker(self, job):
-        try:
-            result = job()
-        except Exception as error:
-            self.ai_queue.put(("error", str(error)))
-            return
-        self.ai_queue.put(("done", result))
-
-    def tell(self, message):
-        self.ai_queue.put(("status", message))
-
-    def ai_poll(self):
-        while True:
-            try:
-                kind, payload = self.ai_queue.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "status":
-                self.ai_status.configure(text=payload)
-                continue
-            if kind == "error":
-                self.ai_failed(payload)
-            else:
-                self.ai_done(payload)
-            return
-        if self.ai_busy:
-            self.root.after(200, self.ai_poll)
-
-    def ai_failed(self, message):
-        self.ai_busy = False
-        for button in self.ai_buttons:
-            button.configure(state="normal")
-        self.ai_status.configure(text="stopped")
-        messagebox.showerror("Qwen", message, parent=self.root)
-
-    def ai_done(self, result):
-        self.ai_busy = False
-        for button in self.ai_buttons:
-            button.configure(state="normal")
-        self.ai_status.configure(text="done - %d x %d px" % (result.shape[1], result.shape[0]))
+    def apply_resize(self):
         if self.image is None:
-            self.original = result
-            self.image = result.copy()
-            self.history = []
-            self.name = "qwen.png"
-            self.reset_sliders()
-            self.show(self.image)
             return
-        self.apply(lambda image: result)
+        w, h = self.spin_w.value(), self.spin_h.value()
+        if w < 10 or h < 10:
+            return
+        self._push_history()
+        base = self._current_adjusted(self.image)
+        interp = cv2.INTER_AREA if (w < base.shape[1] and h < base.shape[0]) else cv2.INTER_CUBIC
+        resized = cv2.resize(base, (w, h), interpolation=interp)
+        self._reset_slider_values()
+        self._set_active_image(resized, reset_view=False)
+        self.status_left.setText(f"Resized to {w} × {h} px")
+        self.canvas.show_toast(f"Resized {w} × {h}")
 
-    def run_text_to_image(self):
-        text = simpledialog.askstring("Text to image", "Describe the image:", parent=self.root)
-        if not text:
-            return
-        try:
-            sd_check()
-        except RuntimeError as error:
-            messagebox.showerror("Qwen", str(error), parent=self.root)
-            return
-        self.start_ai(lambda: qwen_text_to_image(text, self.tell), "starting sd-cli")
+    # -----------------------------------------------------------------------
+    # Qwen AI Studio
+    # -----------------------------------------------------------------------
 
-    def run_ai_edit(self):
-        if self.image is None:
-            self.ai_status.configure(text="open an image first")
-            return
-        text = simpledialog.askstring("AI edit", "What should change?", parent=self.root)
-        if not text:
-            return
-        try:
-            sd_check()
-        except RuntimeError as error:
-            messagebox.showerror("Qwen", str(error), parent=self.root)
-            return
-        base = self.current()
-        self.start_ai(lambda: qwen_edit(base, text, self.tell), "starting sd-cli")
-
-    def run_ai_multi(self):
-        paths = filedialog.askopenfilenames(filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff")])
+    def _add_multi_refs(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select Reference Images", "", IMAGE_FILTER)
         if not paths:
             return
-        paths = list(paths)[:10]
-        text = simpledialog.askstring("AI multi", "What should the model build from these references?",
-                                      parent=self.root)
-        if not text:
+        for path in paths:
+            if len(self.multi_refs) >= 10:
+                break
+            img = read_image(path)
+            if img is not None:
+                self.multi_refs.append((path, img))
+        self._rebuild_refs_grid()
+
+    def _remove_multi_ref(self, idx):
+        if 0 <= idx < len(self.multi_refs):
+            self.multi_refs.pop(idx)
+            self._rebuild_refs_grid()
+
+    def _clear_multi_refs(self):
+        self.multi_refs.clear()
+        self._rebuild_refs_grid()
+
+    def _rebuild_refs_grid(self):
+        while self.refs_grid.count():
+            item = self.refs_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        for i, (path, img) in enumerate(self.multi_refs):
+            pm = bgr_to_pixmap(downscale_max(img, 140))
+            thumb = ReferenceThumb(i, pm, os.path.basename(path))
+            thumb.removed.connect(self._remove_multi_ref)
+            self.refs_grid.addWidget(thumb, i // 3, i % 3)
+        self.multi_count_lbl.setText(f"REFERENCES ({len(self.multi_refs)} / 10)")
+
+    def run_ai_job(self):
+        if self.ai_busy:
+            return
+        prompt = self.prompt_edit.toPlainText().strip()
+        if not prompt:
+            self.canvas.show_toast("Enter a prompt first", 1800)
+            self.prompt_edit.setFocus()
             return
         try:
             sd_check()
         except RuntimeError as error:
-            messagebox.showerror("Qwen", str(error), parent=self.root)
+            QMessageBox.critical(self, "Qwen Setup", str(error))
+            self._refresh_ai_badge()
             return
-        images = []
-        for path in paths:
-            img = read_image(path)
-            if img is not None:
-                images.append(img)
-        if not images:
-            self.ai_status.configure(text="could not read those files")
+
+        if self.ai_mode == 0:
+            images, width, height = [], 1024, 1024
+            note = "Generating 1024 × 1024 from text..."
+        elif self.ai_mode == 1:
+            if self.image is None:
+                self.canvas.show_toast("Open an image first for AI Edit", 2000)
+                return
+            base = self._current_adjusted(self.image)
+            width, height = sd_size(base)
+            images = [base]
+            note = f"Editing image · {width} × {height}"
+        else:
+            if not self.multi_refs:
+                self.canvas.show_toast("Add at least 1 reference image", 2000)
+                return
+            images = [img for _, img in self.multi_refs]
+            width, height = sd_size(images[0])
+            note = f"Building from {len(images)} references · {width} × {height}"
+
+        self.ai_busy = True
+        self.ai_cancel_event.clear()
+        self.ai_start_time = time.time()
+        self.btn_generate.setEnabled(False)
+        self.btn_cancel_ai.show()
+        self.ai_note.setText("Running locally on sd-cli...")
+        self.status_left.setText(note)
+        self.canvas.show_ai_overlay(note, "0:00")
+        self.ai_tick_timer.start(500)
+
+        def worker():
+            try:
+                result = sd_generate(
+                    prompt,
+                    images,
+                    width,
+                    height,
+                    lambda msg: self.aiStatusSignal.emit(msg),
+                    cancel_event=self.ai_cancel_event,
+                    proc_holder=self.ai_proc_holder,
+                )
+            except Exception as err:
+                self.aiFinishedSignal.emit(None, str(err))
+                return
+            self.aiFinishedSignal.emit(result, "")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def cancel_ai_job(self):
+        if not self.ai_busy:
             return
-        self.start_ai(lambda: qwen_multi(images, text, self.tell), "starting sd-cli")
+        self.ai_cancel_event.set()
+        proc = self.ai_proc_holder.get("proc")
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        self.canvas.show_ai_overlay("Cancelling...", self._elapsed_str())
+
+    def _elapsed_str(self):
+        secs = max(0, int(time.time() - self.ai_start_time))
+        return f"{secs // 60}:{secs % 60:02d}"
+
+    def _update_ai_timer(self):
+        if self.ai_busy:
+            self.canvas.ai_elapsed_label.setText(self._elapsed_str())
+
+    def _on_ai_status(self, message):
+        self.status_left.setText(message)
+        self.canvas.ai_overlay_status.setText(message)
+
+    def _on_ai_finished(self, result, error):
+        self.ai_busy = False
+        self.ai_tick_timer.stop()
+        self.btn_generate.setEnabled(True)
+        self.btn_cancel_ai.hide()
+        self.canvas.hide_ai_overlay()
+        self.ai_note.setText("Local Qwen-Image-2.1-Turbo · Ctrl+Enter to run")
+
+        if error == "__CANCELLED__":
+            self.status_left.setText("AI generation cancelled")
+            self.canvas.show_toast("Generation cancelled")
+            return
+        if error:
+            self.status_left.setText("Qwen AI stopped with an error")
+            QMessageBox.critical(self, "Qwen AI Error", error)
+            return
+
+        w, h = result.shape[1], result.shape[0]
+        if self.image is None:
+            self.original = result.copy()
+            self.history = []
+            self.redo_stack = []
+            self.name = "qwen.png"
+            self._reset_slider_values()
+            self._set_active_image(result.copy(), reset_view=True)
+        else:
+            self._push_history()
+            self._reset_slider_values()
+            self._set_active_image(result.copy(), reset_view=False)
+        self.status_left.setText(f"Qwen AI done · {w} × {h} px")
+        self.canvas.show_toast(f"Generated {w} × {h}")
+
+
+def main():
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    window = PhotoEditorWindow()
+    window.show()
+    sys.exit(app.exec())
+
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    main()
