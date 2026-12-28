@@ -220,6 +220,351 @@ FILTERS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Document Scan Core
+# ---------------------------------------------------------------------------
+
+def order_corners(pts):
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    ordered = pts[np.argsort(angles)]
+    tl_idx = int(np.argmin(ordered[:, 0] + ordered[:, 1]))
+    ordered = np.roll(ordered, -tl_idx, axis=0)
+    x = ordered[:, 0]
+    y = ordered[:, 1]
+    signed_area = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    if signed_area < 0:
+        ordered[[1, 3]] = ordered[[3, 1]]
+    return ordered.astype(np.float32)
+
+
+def _is_valid_quad(pts, img_area):
+    quad = order_corners(pts)
+    area = float(cv2.contourArea(quad))
+    if not (0.10 * img_area <= area <= 0.995 * img_area):
+        return False
+    if not cv2.isContourConvex(quad.astype(np.int32)):
+        return False
+    edges = [quad[(i + 1) % 4] - quad[i] for i in range(4)]
+    lens = [float(np.linalg.norm(e)) for e in edges]
+    if min(lens) < 20.0 or (min(lens) / max(max(lens), 1.0)) < 0.12:
+        return False
+    for i in range(4):
+        prev_vec = -edges[(i - 1) % 4]
+        next_vec = edges[i]
+        denom = float(np.linalg.norm(prev_vec) * np.linalg.norm(next_vec))
+        if denom <= 1e-6:
+            return False
+        cos_theta = float(np.dot(prev_vec, next_vec)) / denom
+        if abs(cos_theta) > 0.85:
+            return False
+    return True
+
+
+def paper_quad(img):
+    if img is None or min(img.shape[:2]) < 60:
+        return None
+    h, w = img.shape[:2]
+    work = downscale_max(img, 1000)
+    wh, ww = work.shape[:2]
+    sx = w / float(ww)
+    sy = h / float(wh)
+    work_area = float(ww * wh)
+
+    def _scale_back(q):
+        scaled = q.astype(np.float32).copy()
+        scaled[:, 0] = np.clip(scaled[:, 0] * sx, 0, w - 1)
+        scaled[:, 1] = np.clip(scaled[:, 1] * sy, 0, h - 1)
+        return order_corners(scaled)
+
+    # Pass 1: Canny edges and contours
+    gray = to_gray(work)
+    for blur_k, c_lo, c_hi, close_k in (
+        ((5, 5), 50, 150, 5),
+        ((9, 9), 30, 100, 7),
+    ):
+        blurred = cv2.GaussianBlur(gray, blur_k, 0)
+        edges = cv2.Canny(blurred, c_lo, c_hi)
+        edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((close_k, close_k), np.uint8))
+        edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)[:10]
+        for cnt in contours:
+            if float(cv2.contourArea(cnt)) < 0.10 * work_area:
+                break
+            peri = cv2.arcLength(cnt, True)
+            for eps in (0.02, 0.03, 0.04, 0.05):
+                approx = cv2.approxPolyDP(cnt, eps * peri, True)
+                if len(approx) == 4 and _is_valid_quad(approx, work_area):
+                    return _scale_back(approx.reshape(4, 2))
+
+    # Pass 2: Fallback to largest low-saturation bright region in HSV
+    hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
+    _, s, v = cv2.split(hsv)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    for s_max, v_min in (
+        (65, max(120, int(np.percentile(v, 45)))),
+        (90, max(100, int(np.percentile(v, 50)))),
+    ):
+        mask = ((s < s_max) & (v > v_min)).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
+        cnt = max(contours, key=cv2.contourArea)
+        area = float(cv2.contourArea(cnt))
+        if area < 0.10 * work_area:
+            continue
+        if area > 0.96 * work_area:
+            return None
+        hull = cv2.convexHull(cnt)
+        peri = cv2.arcLength(hull, True)
+        for eps in (0.02, 0.03, 0.04, 0.05, 0.07):
+            approx = cv2.approxPolyDP(hull, eps * peri, True)
+            if len(approx) == 4 and _is_valid_quad(approx, work_area):
+                return _scale_back(approx.reshape(4, 2))
+        box = cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
+        box_area = max(1.0, float(cv2.contourArea(box)))
+        if area / box_area >= 0.65:
+            box[:, 0] = np.clip(box[:, 0], 0, ww - 1)
+            box[:, 1] = np.clip(box[:, 1], 0, wh - 1)
+            if _is_valid_quad(box, work_area):
+                return _scale_back(box)
+
+    return None
+
+
+def page_corners(img, margin=0.03):
+    quad = paper_quad(img)
+    if quad is None:
+        return None, False
+    h, w = img.shape[:2]
+    center = quad.mean(axis=0, keepdims=True)
+    grown = center + (quad - center) * (1.0 + float(margin))
+    grown[:, 0] = np.clip(grown[:, 0], 0, w - 1)
+    grown[:, 1] = np.clip(grown[:, 1], 0, h - 1)
+    return order_corners(grown), True
+
+
+def warp_paper(img, corners):
+    pts = order_corners(corners)
+    tl, tr, br, bl = pts
+    out_w = max(32, int(round(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl)))))
+    out_h = max(32, int(round(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr)))))
+    dst = np.array(
+        [[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]],
+        dtype=np.float32,
+    )
+    matrix = cv2.getPerspectiveTransform(pts, dst)
+    return cv2.warpPerspective(
+        img, matrix, (out_w, out_h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def flatten_lighting(channel):
+    h, w = channel.shape[:2]
+    scale = min(1.0, 1200.0 / float(max(h, w)))
+    if scale < 1.0:
+        small = cv2.resize(
+            channel,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = channel
+    sh, sw = small.shape[:2]
+    k = max(15, min(41, int(round(max(sh, sw) * 0.025)) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
+    bg = cv2.GaussianBlur(bg, (0, 0), sigmaX=max(11.0, k * 0.8))
+    if scale < 1.0:
+        bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.divide(channel, np.maximum(bg, 1), scale=255)
+
+
+def scan_binarize(flat_gray):
+    lo, hi = np.percentile(flat_gray, (2, 99))
+    if hi - lo > 5:
+        stretched = np.clip(
+            (flat_gray.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255
+        ).astype(np.uint8)
+    else:
+        stretched = flat_gray.copy()
+
+    _, bw = cv2.threshold(stretched, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink_ratio = float(np.mean(bw == 0))
+    if 0.005 <= ink_ratio <= 0.35:
+        return bw, ink_ratio, "Otsu"
+
+    block = max(15, min(51, int(round(min(stretched.shape[:2]) * 0.03)) | 1))
+    bw_adapt = cv2.adaptiveThreshold(
+        stretched, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, 10
+    )
+    adapt_ink = float(np.mean(bw_adapt == 0))
+    if 0.005 <= adapt_ink <= 0.35:
+        return bw_adapt, adapt_ink, "Adaptive Gaussian"
+
+    return stretched, float(np.mean(stretched < 160)), "Grayscale fallback"
+
+
+def blur_report(img, threshold=100.0):
+    small = downscale_max(img, 1000)
+    gray = to_gray(small) if small.ndim == 3 else small
+    variance = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    verdict = "Sharp" if variance >= threshold else "Blurry"
+    return variance, verdict
+
+
+def document_enhance(img, auto_crop=True, mode="bw", margin=0.03, custom_corners=None):
+    if custom_corners is not None:
+        work = warp_paper(img, custom_corners)
+        outline_status = "Manual corners"
+        page_detected = True
+    elif auto_crop:
+        corners, found = page_corners(img, margin=margin)
+        if found:
+            work = warp_paper(img, corners)
+            outline_status = "Detected & warped"
+            page_detected = True
+        else:
+            work = img.copy()
+            outline_status = "Full frame"
+            page_detected = False
+    else:
+        work = img.copy()
+        outline_status = "Warp disabled"
+        page_detected = False
+
+    # Measure sharpness before binarization
+    lap_var, verdict = blur_report(work)
+
+    if mode == "color":
+        b, g, r = cv2.split(work)
+        flat_bgr = cv2.merge([flatten_lighting(b), flatten_lighting(g), flatten_lighting(r)])
+        lab = cv2.cvtColor(flat_bgr, cv2.COLOR_BGR2LAB)
+        l, a, b_ch = cv2.split(lab)
+        lo, hi = np.percentile(l, (2, 99))
+        if hi - lo > 5:
+            l = np.clip((l.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        result = cv2.cvtColor(cv2.merge([l, a, b_ch]), cv2.COLOR_LAB2BGR)
+        ink_ratio = float(np.mean(to_gray(result) < 160))
+        method = "Enhanced Color"
+    elif mode == "gray":
+        flat = flatten_lighting(to_gray(work))
+        lo, hi = np.percentile(flat, (2, 99))
+        if hi - lo > 5:
+            stretched = np.clip((flat.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        else:
+            stretched = flat.copy()
+        result = cv2.cvtColor(stretched, cv2.COLOR_GRAY2BGR)
+        ink_ratio = float(np.mean(stretched < 160))
+        method = "Clean Grayscale"
+    else:
+        flat = flatten_lighting(to_gray(work))
+        scanned, ink_ratio, method = scan_binarize(flat)
+        result = cv2.cvtColor(scanned, cv2.COLOR_GRAY2BGR)
+
+    report = {
+        "page_detected": page_detected,
+        "outline_status": outline_status,
+        "laplacian_var": lap_var,
+        "sharpness_verdict": verdict,
+        "ink_ratio": ink_ratio,
+        "method": method,
+        "output_size": (result.shape[1], result.shape[0]),
+    }
+    return result, report
+
+
+# ---------------------------------------------------------------------------
+# Old Photo Restoration Core
+# ---------------------------------------------------------------------------
+
+def scratch_mask(img, threshold=15, ksize=7):
+    gray = to_gray(img) if img.ndim == 3 else img
+    k = max(3, int(ksize) | 1)
+    local_med = cv2.medianBlur(gray, k)
+    mask = (cv2.absdiff(gray, local_med) > int(threshold)).astype(np.uint8) * 255
+    return cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+
+
+def scratch_count(mask):
+    if mask is None or not np.any(mask):
+        return 0
+    num_labels, _ = cv2.connectedComponents((mask > 0).astype(np.uint8), connectivity=8)
+    return max(0, int(num_labels) - 1)
+
+
+def gray_world_balance(img):
+    f = img.astype(np.float32)
+    means = f.mean(axis=(0, 1))
+    avg = float(means.mean())
+    if avg < 1.0:
+        return img.copy()
+    gains = np.clip(avg / np.maximum(means, 1.0), 0.65, 1.5)
+    return np.clip(f * gains[None, None, :], 0, 255).astype(np.uint8)
+
+
+def old_photo_restore(
+    img,
+    threshold=15,
+    contrast_strength=50,
+    sharp_strength=40,
+    white_balance=True,
+):
+    settled = cv2.medianBlur(img, 3)
+    mask = scratch_mask(settled, threshold=threshold, ksize=7)
+    areas = scratch_count(mask)
+    coverage = float(np.mean(mask > 0))
+
+    if areas > 0:
+        repaired = cv2.inpaint(settled, mask, 3, cv2.INPAINT_NS)
+    else:
+        repaired = settled.copy()
+    repaired = cv2.medianBlur(repaired, 3)
+
+    lab = cv2.cvtColor(repaired, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+
+    if contrast_strength > 0:
+        lo, hi = np.percentile(l, (2, 98))
+        if hi - lo > 5:
+            l_st = np.clip((l.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        else:
+            l_st = l.copy()
+        clip_limit = 2.0 if contrast_strength <= 50 else 2.0 + ((contrast_strength - 50) / 50.0) * 2.0
+        l_clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=(8, 8)).apply(l_st)
+        if contrast_strength < 50:
+            alpha = contrast_strength / 50.0
+            l = cv2.addWeighted(l_clahe, alpha, l, 1.0 - alpha, 0)
+        else:
+            l = l_clahe
+
+    if sharp_strength > 0:
+        amount = sharp_strength / 100.0
+        l_blur = cv2.GaussianBlur(l, (0, 0), 2.0)
+        l = cv2.addWeighted(l, 1.0 + amount, l_blur, -amount, 0)
+
+    out = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+    if white_balance:
+        out = gray_world_balance(out)
+
+    report = {
+        "scratches_repaired": areas,
+        "mask_coverage": coverage,
+        "threshold": int(threshold),
+        "contrast_strength": int(contrast_strength),
+        "sharp_strength": int(sharp_strength),
+        "white_balance": bool(white_balance),
+    }
+    return out, report
+
+
 def downscale_max(img, max_dim):
     h, w = img.shape[:2]
     if max(h, w) <= max_dim:
@@ -541,6 +886,65 @@ def draw_icon(name, color=C_TEXT, size=20):
         p.drawLine(QPointF(s * 0.22, s * 0.52), QPointF(s * 0.42, s * 0.72))
         p.drawLine(QPointF(s * 0.42, s * 0.72), QPointF(s * 0.78, s * 0.30))
 
+    elif name == "scan":
+        doc = QPainterPath()
+        doc.moveTo(s * 0.24, s * 0.14)
+        doc.lineTo(s * 0.60, s * 0.14)
+        doc.lineTo(s * 0.76, s * 0.30)
+        doc.lineTo(s * 0.76, s * 0.86)
+        doc.lineTo(s * 0.24, s * 0.86)
+        doc.closeSubpath()
+        p.drawPath(doc)
+        p.drawLine(QPointF(s * 0.60, s * 0.14), QPointF(s * 0.60, s * 0.30))
+        p.drawLine(QPointF(s * 0.60, s * 0.30), QPointF(s * 0.76, s * 0.30))
+        p.drawLine(QPointF(s * 0.35, s * 0.40), QPointF(s * 0.62, s * 0.40))
+        p.drawLine(QPointF(s * 0.35, s * 0.72), QPointF(s * 0.58, s * 0.72))
+        p.drawLine(QPointF(s * 0.13, s * 0.56), QPointF(s * 0.87, s * 0.56))
+
+    elif name == "restore":
+        p.drawRoundedRect(QRectF(s * 0.15, s * 0.26, s * 0.64, s * 0.56), 2.8, 2.8)
+        p.drawEllipse(QPointF(s * 0.33, s * 0.43), s * 0.055, s * 0.055)
+        ridge = QPainterPath()
+        ridge.moveTo(s * 0.21, s * 0.75)
+        ridge.lineTo(s * 0.39, s * 0.56)
+        ridge.lineTo(s * 0.52, s * 0.67)
+        ridge.lineTo(s * 0.63, s * 0.55)
+        ridge.lineTo(s * 0.74, s * 0.75)
+        p.drawPath(ridge)
+        sx, sy = s * 0.78, s * 0.22
+        star = QPainterPath()
+        star.moveTo(sx, sy - s * 0.14)
+        star.lineTo(sx + s * 0.045, sy - s * 0.045)
+        star.lineTo(sx + s * 0.14, sy)
+        star.lineTo(sx + s * 0.045, sy + s * 0.045)
+        star.lineTo(sx, sy + s * 0.14)
+        star.lineTo(sx - s * 0.045, sy + s * 0.045)
+        star.lineTo(sx - s * 0.14, sy)
+        star.lineTo(sx - s * 0.045, sy - s * 0.045)
+        star.closeSubpath()
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(star)
+
+    elif name == "corners":
+        arm = s * 0.20
+        lo, hi = s * 0.18, s * 0.82
+        p.drawLine(QPointF(lo, lo + arm), QPointF(lo, lo))
+        p.drawLine(QPointF(lo, lo), QPointF(lo + arm, lo))
+        p.drawLine(QPointF(hi - arm, lo), QPointF(hi, lo))
+        p.drawLine(QPointF(hi, lo), QPointF(hi, lo + arm))
+        p.drawLine(QPointF(hi, hi - arm), QPointF(hi, hi))
+        p.drawLine(QPointF(hi, hi), QPointF(hi - arm, hi))
+        p.drawLine(QPointF(lo + arm, hi), QPointF(lo, hi))
+        p.drawLine(QPointF(lo, hi), QPointF(lo, hi - arm))
+
+    elif name == "mask":
+        p.drawEllipse(QPointF(c, c), s * 0.32, s * 0.32)
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+        for dx, dy in ((-0.11, -0.10), (0.12, -0.05), (-0.04, 0.12), (0.09, 0.10)):
+            p.drawEllipse(QPointF(c + s * dx, c + s * dy), s * 0.045, s * 0.045)
+
     p.end()
     return QIcon(pm)
 
@@ -639,22 +1043,30 @@ class SmoothSliderTrack(QWidget):
             width = max(0.0, x_val - pad)
 
         # Filled active bar
+        enabled = self.isEnabled()
         if width > 0.5:
-            grad = QLinearGradient(left, cy, left + width, cy)
-            grad.setColorAt(0.0, QColor(C_AI_START if self._value < 0 else C_ACCENT))
-            grad.setColorAt(1.0, QColor(C_ACCENT_HOVER))
-            p.setBrush(grad)
+            if enabled:
+                grad = QLinearGradient(left, cy, left + width, cy)
+                grad.setColorAt(0.0, QColor(C_AI_START if self._value < 0 else C_ACCENT))
+                grad.setColorAt(1.0, QColor(C_ACCENT_HOVER))
+                p.setBrush(grad)
+            else:
+                p.setBrush(QColor("#3b4152"))
             p.drawRoundedRect(QRectF(left, cy - track_h / 2, width, track_h), 2, 2)
 
         # Thumb glow when active/hovered
-        if self._hovered or self._dragging:
+        if enabled and (self._hovered or self._dragging):
             p.setBrush(QColor(79, 140, 255, 58))
             p.drawEllipse(QPointF(x_val, cy), 10.5, 10.5)
 
         # Thumb knob
-        r = 6.8 if (self._hovered or self._dragging) else 5.8
-        p.setBrush(QColor("#ffffff"))
-        p.setPen(QPen(QColor(C_ACCENT if self._value != self.default else "#5f6a82"), 1.8))
+        r = 6.8 if (enabled and (self._hovered or self._dragging)) else 5.8
+        if enabled:
+            p.setBrush(QColor("#ffffff"))
+            p.setPen(QPen(QColor(C_ACCENT if self._value != self.default else "#5f6a82"), 1.8))
+        else:
+            p.setBrush(QColor("#7c8496"))
+            p.setPen(QPen(QColor("#3b4152"), 1.6))
         p.drawEllipse(QPointF(x_val, cy), r, r)
         p.end()
 
@@ -717,6 +1129,79 @@ class AdjustmentSlider(QWidget):
 
     def reset(self):
         self.setValue(self.default, emit=True)
+
+
+class ToggleRow(QWidget):
+    toggled = Signal(bool)
+
+    def __init__(self, label, checked=True, parent=None):
+        super().__init__(parent)
+        self._checked = bool(checked)
+        self._hovered = False
+        self.setFixedHeight(28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        self.label = QLabel(label)
+        self.label.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 12px; font-weight: 500; border: none;")
+        hl.addWidget(self.label)
+        hl.addStretch()
+        hl.addSpacing(40)
+
+    def isChecked(self):
+        return self._checked
+
+    def setChecked(self, val, emit=False):
+        val = bool(val)
+        if val != self._checked:
+            self._checked = val
+            self.update()
+            if emit:
+                self.toggled.emit(val)
+
+    def setEnabled(self, enabled):
+        super().setEnabled(enabled)
+        color = C_TEXT_SEC if enabled else C_TEXT_MUTED
+        self.label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 500; border: none;")
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self.setChecked(not self._checked, emit=True)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        tw, th = 36.0, 20.0
+        tx = self.width() - tw
+        ty = (self.height() - th) / 2.0
+        enabled = self.isEnabled()
+
+        if self._checked:
+            bg = QColor(C_ACCENT if enabled else "#324360")
+        else:
+            bg = QColor("#323848" if (enabled and self._hovered) else "#2a2f3c")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(tx, ty, tw, th), th / 2.0, th / 2.0)
+
+        r = 7.0
+        kx = tx + tw - th / 2.0 if self._checked else tx + th / 2.0
+        ky = ty + th / 2.0
+        p.setBrush(QColor("#ffffff" if enabled else "#8d95a5"))
+        p.drawEllipse(QPointF(kx, ky), r, r)
+        p.end()
 
 
 class HistogramWidget(QWidget):
@@ -1047,6 +1532,7 @@ class ImageCanvas(QWidget):
     aiRequested = Signal()
     zoomChanged = Signal(float)
     compareToggled = Signal(bool)
+    quadChanged = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1064,9 +1550,12 @@ class ImageCanvas(QWidget):
         self.pan = QPointF(0.0, 0.0)
         self.compare_mode = False
         self.split_ratio = 0.5
+        self.quad_points = None
 
         self._panning = False
         self._dragging_split = False
+        self._dragging_corner = -1
+        self._hover_corner = -1
         self._last_pos = QPointF()
         self._space_held = False
         self._drop_hover = False
@@ -1262,6 +1751,9 @@ class ImageCanvas(QWidget):
             self.before_pm = None
             self._last_before_ref = None
             self.logical_size = None
+            self.quad_points = None
+            self._dragging_corner = -1
+            self._hover_corner = -1
             self.empty_card.show()
             self.hud.hide()
             self.update()
@@ -1381,11 +1873,68 @@ class ImageCanvas(QWidget):
             self.unsetCursor()
         super().keyReleaseEvent(event)
 
+    def set_quad(self, points):
+        if points is None:
+            self.quad_points = None
+        else:
+            self.quad_points = np.asarray(points, dtype=np.float32).reshape(4, 2).copy()
+        self._dragging_corner = -1
+        self._hover_corner = -1
+        self.update()
+
+    def _img_to_canvas(self, pt):
+        rect = self._image_rect()
+        if self.logical_size is None or rect.isEmpty():
+            return QPointF()
+        iw, ih = self.logical_size
+        return QPointF(
+            rect.left() + (float(pt[0]) / max(1.0, float(iw))) * rect.width(),
+            rect.top() + (float(pt[1]) / max(1.0, float(ih))) * rect.height(),
+        )
+
+    def _canvas_to_img(self, pos):
+        rect = self._image_rect()
+        if self.logical_size is None or rect.isEmpty():
+            return np.array([0.0, 0.0], dtype=np.float32)
+        iw, ih = self.logical_size
+        nx = (pos.x() - rect.left()) / max(1.0, rect.width())
+        ny = (pos.y() - rect.top()) / max(1.0, rect.height())
+        px = max(0.0, min(float(iw - 1), nx * float(iw)))
+        py = max(0.0, min(float(ih - 1), ny * float(ih)))
+        return np.array([px, py], dtype=np.float32)
+
+    def _hit_corner(self, pos, radius=18.0):
+        if self.quad_points is None:
+            return -1
+        best_idx = -1
+        best_dist = radius
+        for i in range(4):
+            cp = self._img_to_canvas(self.quad_points[i])
+            dist = float(np.hypot(pos.x() - cp.x(), pos.y() - cp.y()))
+            if dist <= best_dist:
+                best_dist = dist
+                best_idx = i
+        return best_idx
+
     def mousePressEvent(self, event):
         if self.after_pm is None:
             return
         pos = event.position()
         rect = self._image_rect()
+
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.quad_points is not None
+            and not self.compare_mode
+            and not self._space_held
+        ):
+            idx = self._hit_corner(pos)
+            if idx >= 0:
+                self._dragging_corner = idx
+                self._hover_corner = idx
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+                return
 
         if event.button() == Qt.MouseButton.LeftButton and self.compare_mode and not self._space_held:
             split_x = rect.left() + rect.width() * self.split_ratio
@@ -1406,6 +1955,10 @@ class ImageCanvas(QWidget):
         if self.after_pm is None:
             return
         pos = event.position()
+        if self._dragging_corner >= 0 and self.quad_points is not None:
+            self.quad_points[self._dragging_corner] = self._canvas_to_img(pos)
+            self.update()
+            return
         if self._dragging_split:
             rect = self._image_rect()
             self.split_ratio = max(0.02, min(0.98, (pos.x() - rect.left()) / max(1.0, rect.width())))
@@ -1417,6 +1970,14 @@ class ImageCanvas(QWidget):
             self.fit_mode = False
             self.update()
             return
+        if self.quad_points is not None and not self.compare_mode and not self._space_held:
+            idx = self._hit_corner(pos)
+            if idx != self._hover_corner:
+                self._hover_corner = idx
+                self.update()
+            if idx >= 0:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                return
         if self.compare_mode and not self._space_held:
             rect = self._image_rect()
             split_x = rect.left() + rect.width() * self.split_ratio
@@ -1429,6 +1990,16 @@ class ImageCanvas(QWidget):
             self.unsetCursor()
 
     def mouseReleaseEvent(self, event):
+        if self._dragging_corner >= 0:
+            self._dragging_corner = -1
+            if self.quad_points is not None:
+                self.quadChanged.emit(self.quad_points.copy())
+            if self._space_held or self._hover_corner >= 0:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.unsetCursor()
+            self.update()
+            return
         if self._dragging_split:
             self._dragging_split = False
         if self._panning:
@@ -1533,6 +2104,35 @@ class ImageCanvas(QWidget):
                 p.setPen(QPen(QColor("#2c3242"), 1))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(rect)
+
+                if self.quad_points is not None:
+                    pts = [self._img_to_canvas(self.quad_points[i]) for i in range(4)]
+                    poly = QPolygonF(pts)
+                    dim_path = QPainterPath()
+                    dim_path.setFillRule(Qt.FillRule.OddEvenFill)
+                    dim_path.addRect(rect)
+                    dim_path.addPolygon(poly)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(0, 0, 0, 115))
+                    p.drawPath(dim_path)
+
+                    p.setPen(QPen(QColor(C_ACCENT_HOVER), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawPolygon(poly)
+
+                    for i, pt in enumerate(pts):
+                        active = (i == self._hover_corner) or (i == self._dragging_corner)
+                        r = 8.5 if active else 7.0
+                        if active:
+                            p.setPen(Qt.PenStyle.NoPen)
+                            p.setBrush(QColor(79, 140, 255, 70))
+                            p.drawEllipse(pt, 13.0, 13.0)
+                        p.setBrush(QColor("#ffffff"))
+                        p.setPen(QPen(QColor(C_ACCENT), 2.0))
+                        p.drawEllipse(pt, r, r)
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QColor(C_ACCENT))
+                        p.drawEllipse(pt, 2.2, 2.2)
 
         # Drag-and-drop highlight overlay
         if self._drop_hover:
@@ -1640,6 +2240,14 @@ def apply_dark_titlebar(hwnd):
         pass
 
 
+TAB_ADJUST = 0
+TAB_FILTERS = 1
+TAB_EDIT = 2
+TAB_SCAN = 3
+TAB_RESTORE = 4
+TAB_AI = 5
+
+
 class PhotoEditorWindow(QMainWindow):
     aiStatusSignal = Signal(str)
     aiFinishedSignal = Signal(object, str)  # (result_img_or_None, error_or_empty)
@@ -1661,6 +2269,9 @@ class PhotoEditorWindow(QMainWindow):
         self.aspect_locked = True
         self.aspect_ratio = 1.0
 
+        self.scan_mode = "bw"
+        self.restore_mask_active = False
+
         self.ai_busy = False
         self.ai_mode = 0  # 0=text2img, 1=edit, 2=multi
         self.ai_start_time = 0.0
@@ -1675,6 +2286,11 @@ class PhotoEditorWindow(QMainWindow):
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(16)
         self.preview_timer.timeout.connect(self._render_live_preview)
+
+        self.restore_mask_timer = QTimer(self)
+        self.restore_mask_timer.setSingleShot(True)
+        self.restore_mask_timer.setInterval(60)
+        self.restore_mask_timer.timeout.connect(self._render_restore_mask_preview)
 
         self.aiStatusSignal.connect(self._on_ai_status)
         self.aiFinishedSignal.connect(self._on_ai_finished)
@@ -1710,8 +2326,11 @@ class PhotoEditorWindow(QMainWindow):
         self.canvas = ImageCanvas()
         self.canvas.fileDropped.connect(self.load_path)
         self.canvas.openRequested.connect(self.open_image)
-        self.canvas.aiRequested.connect(lambda: self._select_tab(3))
-        self.canvas.compareToggled.connect(self.btn_compare.setChecked)
+        self.canvas.aiRequested.connect(lambda: self._select_tab(TAB_AI))
+        self.canvas.compareToggled.connect(self._on_canvas_compare_toggled)
+        self.canvas.quadChanged.connect(
+            lambda _pts: self.status_left.setText("Manual corners set — click Scan Document")
+        )
         body.addWidget(self.canvas, stretch=1)
 
         body.addWidget(self._build_inspector())
@@ -1833,6 +2452,8 @@ class PhotoEditorWindow(QMainWindow):
             ("adjust", "Adjust"),
             ("filters", "Filters"),
             ("edit", "Edit"),
+            ("scan", "Scan"),
+            ("restore", "Restore"),
             ("ai", "Qwen AI"),
         ]):
             btn = RailButton(icon_name, label)
@@ -1882,6 +2503,8 @@ class PhotoEditorWindow(QMainWindow):
         self.stack.addWidget(self._build_adjust_tab())
         self.stack.addWidget(self._build_filters_tab())
         self.stack.addWidget(self._build_edit_tab())
+        self.stack.addWidget(self._build_scan_tab())
+        self.stack.addWidget(self._build_restore_tab())
         self.stack.addWidget(self._build_ai_tab())
         scroll.setWidget(self.stack)
 
@@ -2077,6 +2700,256 @@ class PhotoEditorWindow(QMainWindow):
         hrow.addWidget(b_undo)
         hrow.addWidget(b_reset)
         vl.addLayout(hrow)
+
+        vl.addStretch()
+        return page
+
+    def _make_report_row(self, key_text):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        k_lbl = QLabel(key_text)
+        k_lbl.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; border: none;")
+        v_lbl = QLabel("—")
+        v_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        v_lbl.setStyleSheet(
+            f"color: {C_TEXT}; font-family: 'Consolas', 'Segoe UI'; font-size: 11px; font-weight: 600; border: none;"
+        )
+        row.addWidget(k_lbl)
+        row.addStretch()
+        row.addWidget(v_lbl)
+        return row, v_lbl
+
+    def _build_scan_tab(self):
+        page, vl = self._make_tab_page()
+
+        vl.addWidget(section_label("SCAN MODE"))
+        seg = QFrame()
+        seg.setObjectName("segmented")
+        sl = QHBoxLayout(seg)
+        sl.setContentsMargins(3, 3, 3, 3)
+        sl.setSpacing(3)
+
+        self.scan_mode_group = QButtonGroup(self)
+        self.scan_mode_group.setExclusive(True)
+        for idx, label in enumerate(("B&W Scan", "Grayscale", "Color Clean")):
+            b = QPushButton(label)
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            if idx == 0:
+                b.setChecked(True)
+            self.scan_mode_group.addButton(b, idx)
+            sl.addWidget(b)
+        self.scan_mode_group.idClicked.connect(self._set_scan_mode)
+        vl.addWidget(seg)
+
+        self.scan_mode_desc = QLabel(
+            "Flatten uneven lighting, stretch contrast, and binarize with Otsu plus adaptive ink guard."
+        )
+        self.scan_mode_desc.setWordWrap(True)
+        self.scan_mode_desc.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 11px;")
+        vl.addWidget(self.scan_mode_desc)
+
+        vl.addWidget(section_label("PAGE DETECTION"))
+        pcard = QFrame()
+        pcard.setObjectName("groupCard")
+        pl = QVBoxLayout(pcard)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(8)
+
+        self.t_scan_autocrop = ToggleRow("Auto-detect & warp page", checked=True)
+        self.t_scan_autocrop.toggled.connect(self._on_scan_autocrop_toggled)
+        pl.addWidget(self.t_scan_autocrop)
+
+        self.s_scan_margin = AdjustmentSlider("White Margin (%)", 0, 10, 3)
+        pl.addWidget(self.s_scan_margin)
+
+        self.btn_scan_corners = QPushButton("Preview / Adjust Corners")
+        self.btn_scan_corners.setObjectName("softBtn")
+        self.btn_scan_corners.setCheckable(True)
+        self.btn_scan_corners.setIcon(draw_icon("corners", C_TEXT, 15))
+        self.btn_scan_corners.setFixedHeight(34)
+        self.btn_scan_corners.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scan_corners.clicked.connect(self._toggle_scan_corners)
+        pl.addWidget(self.btn_scan_corners)
+        vl.addWidget(pcard)
+
+        self.btn_scan_run = QPushButton("Scan Document")
+        self.btn_scan_run.setObjectName("primaryBtn")
+        self.btn_scan_run.setIcon(draw_icon("scan", "#ffffff", 16))
+        self.btn_scan_run.setFixedHeight(40)
+        self.btn_scan_run.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scan_run.clicked.connect(self.run_document_scan)
+        vl.addWidget(self.btn_scan_run)
+
+        vl.addWidget(section_label("SCAN REPORT"))
+        rcard = QFrame()
+        rcard.setObjectName("groupCard")
+        rl = QVBoxLayout(rcard)
+        rl.setContentsMargins(14, 12, 14, 12)
+        rl.setSpacing(6)
+
+        self.scan_report_empty = QLabel(
+            "Run Scan Document to flatten shadows, correct perspective, and inspect sharpness & ink ratio."
+        )
+        self.scan_report_empty.setWordWrap(True)
+        self.scan_report_empty.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; border: none;")
+        rl.addWidget(self.scan_report_empty)
+
+        self.scan_report_body = QWidget()
+        self.scan_report_body.setStyleSheet("background: transparent; border: none;")
+        rbl = QVBoxLayout(self.scan_report_body)
+        rbl.setContentsMargins(0, 0, 0, 0)
+        rbl.setSpacing(6)
+
+        r_sharp, self.lbl_scan_sharp = self._make_report_row("Sharpness")
+        r_ink, self.lbl_scan_ink = self._make_report_row("Ink Ratio")
+        r_method, self.lbl_scan_method = self._make_report_row("Method")
+        r_outline, self.lbl_scan_outline = self._make_report_row("Page Outline")
+        r_size, self.lbl_scan_size = self._make_report_row("Output Size")
+        for row in (r_sharp, r_ink, r_method, r_outline, r_size):
+            rbl.addLayout(row)
+
+        self.btn_scan_compare = QPushButton("Compare Before / After")
+        self.btn_scan_compare.setObjectName("softBtn")
+        self.btn_scan_compare.setIcon(draw_icon("compare", C_TEXT, 14))
+        self.btn_scan_compare.setFixedHeight(32)
+        self.btn_scan_compare.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scan_compare.clicked.connect(self._activate_compare_from_report)
+        rbl.addSpacing(4)
+        rbl.addWidget(self.btn_scan_compare)
+
+        self.scan_report_body.hide()
+        rl.addWidget(self.scan_report_body)
+        vl.addWidget(rcard)
+
+        tip = QLabel("Tip: Drag corner handles directly on the canvas to refine tricky page outlines. Press Esc to hide.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; margin-top: 2px;")
+        vl.addWidget(tip)
+
+        vl.addStretch()
+        return page
+
+    def _build_restore_tab(self):
+        page, vl = self._make_tab_page()
+
+        vl.addWidget(section_label("DEFECT REMOVAL"))
+        dcard = QFrame()
+        dcard.setObjectName("groupCard")
+        dl = QVBoxLayout(dcard)
+        dl.setContentsMargins(14, 12, 14, 12)
+        dl.setSpacing(8)
+
+        self.s_restore_thresh = AdjustmentSlider("Defect Threshold", 5, 40, 15)
+        self.s_restore_thresh.valueChanged.connect(self._on_restore_thresh_change)
+        dl.addWidget(self.s_restore_thresh)
+
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(5)
+        for label, val in (("Gentle (24)", 24), ("Standard (15)", 15), ("Strong (10)", 10)):
+            cb = QPushButton(label)
+            cb.setObjectName("chipBtn")
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.clicked.connect(lambda _=False, v=val: self.s_restore_thresh.setValue(v, emit=True))
+            chip_row.addWidget(cb)
+        dl.addLayout(chip_row)
+
+        self.btn_restore_mask = QPushButton("Preview Defect Mask")
+        self.btn_restore_mask.setObjectName("softBtn")
+        self.btn_restore_mask.setCheckable(True)
+        self.btn_restore_mask.setIcon(draw_icon("mask", C_TEXT, 15))
+        self.btn_restore_mask.setFixedHeight(34)
+        self.btn_restore_mask.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore_mask.clicked.connect(self._toggle_restore_mask)
+        dl.addWidget(self.btn_restore_mask)
+
+        self.restore_mask_info = QLabel("")
+        self.restore_mask_info.setStyleSheet(
+            f"color: {C_WARNING}; font-family: 'Consolas', 'Segoe UI'; font-size: 10px; border: none;"
+        )
+        self.restore_mask_info.hide()
+        dl.addWidget(self.restore_mask_info)
+        vl.addWidget(dcard)
+
+        vl.addWidget(section_label("TONE & COLOR"))
+        tcard = QFrame()
+        tcard.setObjectName("groupCard")
+        tl = QVBoxLayout(tcard)
+        tl.setContentsMargins(14, 12, 14, 12)
+        tl.setSpacing(6)
+
+        self.s_restore_contrast = AdjustmentSlider("Contrast Lift", 0, 100, 50)
+        self.s_restore_sharp = AdjustmentSlider("Detail Sharpen", 0, 100, 40)
+        self.t_restore_wb = ToggleRow("Grey-World White Balance", checked=True)
+        tl.addWidget(self.s_restore_contrast)
+        tl.addWidget(self.s_restore_sharp)
+        tl.addWidget(self.t_restore_wb)
+        vl.addWidget(tcard)
+
+        action_col = QVBoxLayout()
+        action_col.setSpacing(7)
+        self.btn_restore_run = QPushButton("Restore Old Photo")
+        self.btn_restore_run.setObjectName("primaryBtn")
+        self.btn_restore_run.setIcon(draw_icon("restore", "#ffffff", 16))
+        self.btn_restore_run.setFixedHeight(40)
+        self.btn_restore_run.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore_run.clicked.connect(self.run_old_photo_restore)
+
+        self.btn_restore_reset = QPushButton("Reset Controls")
+        self.btn_restore_reset.setObjectName("softBtn")
+        self.btn_restore_reset.setFixedHeight(32)
+        self.btn_restore_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore_reset.clicked.connect(self._reset_restore_controls)
+        action_col.addWidget(self.btn_restore_run)
+        action_col.addWidget(self.btn_restore_reset)
+        vl.addLayout(action_col)
+
+        vl.addWidget(section_label("RESTORATION REPORT"))
+        rcard = QFrame()
+        rcard.setObjectName("groupCard")
+        rl = QVBoxLayout(rcard)
+        rl.setContentsMargins(14, 12, 14, 12)
+        rl.setSpacing(6)
+
+        self.restore_report_empty = QLabel(
+            "Removes grain, dust dots, and scratches via Navier-Stokes inpainting, then lifts LAB contrast."
+        )
+        self.restore_report_empty.setWordWrap(True)
+        self.restore_report_empty.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; border: none;")
+        rl.addWidget(self.restore_report_empty)
+
+        self.restore_report_body = QWidget()
+        self.restore_report_body.setStyleSheet("background: transparent; border: none;")
+        rbl = QVBoxLayout(self.restore_report_body)
+        rbl.setContentsMargins(0, 0, 0, 0)
+        rbl.setSpacing(6)
+
+        r_areas, self.lbl_restore_areas = self._make_report_row("Scratches Repaired")
+        r_cov, self.lbl_restore_cov = self._make_report_row("Pixels Inpainted")
+        r_tone, self.lbl_restore_tone = self._make_report_row("Tone Lift")
+        r_wb, self.lbl_restore_wb = self._make_report_row("White Balance")
+        for row in (r_areas, r_cov, r_tone, r_wb):
+            rbl.addLayout(row)
+
+        self.btn_restore_compare = QPushButton("Compare Before / After")
+        self.btn_restore_compare.setObjectName("softBtn")
+        self.btn_restore_compare.setIcon(draw_icon("compare", C_TEXT, 14))
+        self.btn_restore_compare.setFixedHeight(32)
+        self.btn_restore_compare.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore_compare.clicked.connect(self._activate_compare_from_report)
+        rbl.addSpacing(4)
+        rbl.addWidget(self.btn_restore_compare)
+
+        self.restore_report_body.hide()
+        rl.addWidget(self.restore_report_body)
+        vl.addWidget(rcard)
+
+        tip = QLabel("Tip: Preview the coral mask before restoring to avoid erasing fine facial or text details.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; margin-top: 2px;")
+        vl.addWidget(tip)
 
         vl.addStretch()
         return page
@@ -2332,7 +3205,7 @@ class PhotoEditorWindow(QMainWindow):
                 background: {C_CARD_HOVER};
                 border-color: {C_BORDER_LIGHT};
             }}
-            QPushButton#toolBtn:checked {{
+            QPushButton#toolBtn:checked, QPushButton#softBtn:checked {{
                 background: {C_ACCENT_SOFT};
                 border-color: {C_ACCENT};
                 color: {C_ACCENT_HOVER};
@@ -2542,6 +3415,7 @@ class PhotoEditorWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self.canvas.step_zoom(1.25))
         QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.canvas.step_zoom(1 / 1.25))
         QShortcut(QKeySequence("C"), self, activated=self._hotkey_compare)
+        QShortcut(QKeySequence("Escape"), self, activated=self._hotkey_escape)
 
     def eventFilter(self, obj, event):
         if obj is self.prompt_edit and event.type() == QEvent.Type.KeyPress:
@@ -2559,11 +3433,23 @@ class PhotoEditorWindow(QMainWindow):
         self.btn_compare.setChecked(not self.btn_compare.isChecked())
         self._toggle_compare(self.btn_compare.isChecked())
 
+    def _hotkey_escape(self):
+        if self.canvas.quad_points is not None:
+            self._clear_scan_corners()
+            self.status_left.setText("Corner overlay closed")
+        elif self.restore_mask_active:
+            self._clear_restore_mask_preview(restore_canvas=True)
+            self.status_left.setText("Defect mask preview closed")
+
     # -----------------------------------------------------------------------
     # Navigation & State Helpers
     # -----------------------------------------------------------------------
 
     def _select_tab(self, index):
+        if index != TAB_SCAN:
+            self._clear_scan_corners()
+        if index != TAB_RESTORE and self.restore_mask_active:
+            self._clear_restore_mask_preview(restore_canvas=True)
         self.stack.setCurrentIndex(index)
         for i, btn in enumerate(self.rail_buttons):
             btn.set_active(i == index)
@@ -2571,6 +3457,8 @@ class PhotoEditorWindow(QMainWindow):
             ("Adjustments", "LIVE"),
             ("Filters", "9 PRESETS"),
             ("Transform & Size", "EDIT"),
+            ("Document Scan", "SCANNER"),
+            ("Old Photo Restore", "RESTORE"),
             ("Qwen AI Studio", "LOCAL"),
         ]
         title, sub = titles[index]
@@ -2624,6 +3512,12 @@ class PhotoEditorWindow(QMainWindow):
         self.btn_bake.setEnabled(has_img and self._has_slider_changes())
         self.btn_reset_sliders.setEnabled(self._has_slider_changes())
         self.btn_resize.setEnabled(has_img)
+        self.btn_scan_run.setEnabled(has_img)
+        self.btn_scan_corners.setEnabled(has_img and self.t_scan_autocrop.isChecked())
+        self.btn_scan_compare.setEnabled(has_img)
+        self.btn_restore_run.setEnabled(has_img)
+        self.btn_restore_mask.setEnabled(has_img)
+        self.btn_restore_compare.setEnabled(has_img)
         self.status_history.setText(f"History: {len(self.history)}")
 
         if has_img:
@@ -2710,6 +3604,10 @@ class PhotoEditorWindow(QMainWindow):
         self.history = []
         self.redo_stack = []
         self.name = os.path.basename(path)
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
+        self._reset_scan_report()
+        self._reset_restore_report()
         self._reset_slider_values()
         self.btn_compare.setChecked(False)
         self.canvas.set_compare_mode(False)
@@ -2781,9 +3679,30 @@ class PhotoEditorWindow(QMainWindow):
             self.canvas.show_toast("Sliders reset")
         self._update_action_states()
 
+    def _refresh_canvas_display(self):
+        if self.image is None:
+            self.canvas.set_images(None)
+            self.histogram.update_image(None)
+            return
+        if self._has_slider_changes():
+            adjusted_preview = self._current_adjusted(self.preview_base)
+            h, w = self.image.shape[:2]
+            self.canvas.set_images(
+                adjusted_preview,
+                self.original,
+                reset_view=False,
+                logical_size=(w, h),
+            )
+            self.histogram.update_image(adjusted_preview)
+        else:
+            self.canvas.set_images(self.image, self.original, reset_view=False)
+            self.histogram.update_image(self.preview_base)
+
     def bake_adjustments(self):
         if self.image is None or not self._has_slider_changes():
             return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         self._push_history()
         baked = self._current_adjusted(self.image)
         self._reset_slider_values()
@@ -2795,6 +3714,8 @@ class PhotoEditorWindow(QMainWindow):
         if self.image is None:
             self.canvas.show_toast("Open an image first", 1600)
             return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         self._push_history()
         result = func(self._current_adjusted(self.image))
         self._reset_slider_values()
@@ -2805,6 +3726,8 @@ class PhotoEditorWindow(QMainWindow):
     def undo(self):
         if not self.history:
             return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         self.redo_stack.append(self.image.copy())
         img = self.history.pop()
         self._reset_slider_values()
@@ -2815,6 +3738,8 @@ class PhotoEditorWindow(QMainWindow):
     def redo(self):
         if not self.redo_stack:
             return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         self.history.append(self.image.copy())
         img = self.redo_stack.pop()
         self._reset_slider_values()
@@ -2825,6 +3750,8 @@ class PhotoEditorWindow(QMainWindow):
     def reset_all(self):
         if self.original is None:
             return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         self._push_history()
         self._reset_slider_values()
         self._set_active_image(self.original.copy(), reset_view=True)
@@ -2832,8 +3759,270 @@ class PhotoEditorWindow(QMainWindow):
         self.canvas.show_toast("Reset to original")
 
     def _toggle_compare(self, checked):
+        if checked:
+            self._clear_scan_corners()
+            if self.restore_mask_active:
+                self._clear_restore_mask_preview(restore_canvas=True)
         self.canvas.set_compare_mode(checked)
         self.status_left.setText("Before / After comparison active — drag divider" if checked else "Ready")
+
+    def _on_canvas_compare_toggled(self, checked):
+        self.btn_compare.setChecked(checked)
+        if checked:
+            self._clear_scan_corners()
+            if self.restore_mask_active:
+                self._clear_restore_mask_preview(restore_canvas=True)
+        self.status_left.setText("Before / After comparison active — drag divider" if checked else "Ready")
+
+    def _activate_compare_from_report(self):
+        if self.image is None:
+            return
+        self.btn_compare.setChecked(True)
+        self._toggle_compare(True)
+
+    # -----------------------------------------------------------------------
+    # Document Scan Controls
+    # -----------------------------------------------------------------------
+
+    def _set_scan_mode(self, mode_id):
+        modes = [
+            (
+                "bw",
+                "Flatten uneven lighting, stretch contrast, and binarize with Otsu plus adaptive ink guard.",
+            ),
+            (
+                "gray",
+                "Remove shadows and uneven lighting, returning a clean contrast-stretched grayscale page.",
+            ),
+            (
+                "color",
+                "Preserve ink, stamps, and highlights while flattening page shadows across colour channels.",
+            ),
+        ]
+        self.scan_mode, desc = modes[mode_id]
+        self.scan_mode_desc.setText(desc)
+
+    def _on_scan_autocrop_toggled(self, enabled):
+        self.s_scan_margin.setEnabled(enabled)
+        if not enabled:
+            self._clear_scan_corners()
+        self._update_action_states()
+
+    def _clear_scan_corners(self):
+        self.canvas.set_quad(None)
+        if hasattr(self, "btn_scan_corners"):
+            self.btn_scan_corners.setChecked(False)
+
+    def _reset_scan_report(self):
+        self.scan_report_empty.show()
+        self.scan_report_body.hide()
+
+    def _toggle_scan_corners(self, checked):
+        if not checked:
+            self._clear_scan_corners()
+            self.status_left.setText("Corner overlay closed")
+            return
+        if self.image is None:
+            self.btn_scan_corners.setChecked(False)
+            self.canvas.show_toast("Open an image first", 1600)
+            return
+        if self.btn_compare.isChecked():
+            self.btn_compare.setChecked(False)
+            self.canvas.set_compare_mode(False)
+
+        source = self._current_adjusted(self.image)
+        corners, found = page_corners(source, margin=self.s_scan_margin.value() / 100.0)
+        if found:
+            self.canvas.set_quad(corners)
+            self.status_left.setText("Drag corner handles to adjust page outline")
+            self.canvas.show_toast("Drag corners to fine-tune page outline", 2200)
+        else:
+            h, w = source.shape[:2]
+            fallback = np.array(
+                [
+                    [w * 0.08, h * 0.08],
+                    [w * 0.92, h * 0.08],
+                    [w * 0.92, h * 0.92],
+                    [w * 0.08, h * 0.92],
+                ],
+                dtype=np.float32,
+            )
+            self.canvas.set_quad(fallback)
+            self.status_left.setText("No crisp outline found — adjust corners manually")
+            self.canvas.show_toast("No crisp outline — drag corners manually", 2400)
+
+    def run_document_scan(self):
+        if self.image is None:
+            self.canvas.show_toast("Open an image first", 1600)
+            return
+        custom_corners = self.canvas.quad_points.copy() if self.canvas.quad_points is not None else None
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
+        prev_shape = self.image.shape[:2]
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            source = self._current_adjusted(self.image)
+            result, report = document_enhance(
+                source,
+                auto_crop=self.t_scan_autocrop.isChecked(),
+                mode=self.scan_mode,
+                margin=self.s_scan_margin.value() / 100.0,
+                custom_corners=custom_corners,
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        self._push_history()
+        self._reset_slider_values()
+        self._set_active_image(result, reset_view=(result.shape[:2] != prev_shape))
+
+        verdict = report["sharpness_verdict"]
+        v_color = C_SUCCESS if verdict == "Sharp" else C_WARNING
+        self.lbl_scan_sharp.setText(f"{verdict} ({report['laplacian_var']:.0f})")
+        self.lbl_scan_sharp.setStyleSheet(
+            f"color: {v_color}; font-family: 'Consolas', 'Segoe UI'; font-size: 11px; font-weight: 600; border: none;"
+        )
+        self.lbl_scan_ink.setText(f"{report['ink_ratio'] * 100.0:.1f}%")
+        self.lbl_scan_method.setText(report["method"])
+        self.lbl_scan_outline.setText(report["outline_status"])
+        ow, oh = report["output_size"]
+        self.lbl_scan_size.setText(f"{ow} × {oh} px")
+        self.scan_report_empty.hide()
+        self.scan_report_body.show()
+
+        self.status_left.setText(
+            f"Document scanned · {verdict} ({report['method']}, ink {report['ink_ratio'] * 100.0:.1f}%)"
+        )
+        self.canvas.show_toast(f"Document scanned · {verdict} ({report['method']})", 2300)
+
+    # -----------------------------------------------------------------------
+    # Old Photo Restoration Controls
+    # -----------------------------------------------------------------------
+
+    def _reset_restore_report(self):
+        self.restore_report_empty.show()
+        self.restore_report_body.hide()
+
+    def _reset_restore_controls(self):
+        self.s_restore_thresh.setValue(15, emit=True)
+        self.s_restore_contrast.setValue(50, emit=False)
+        self.s_restore_sharp.setValue(40, emit=False)
+        self.t_restore_wb.setChecked(True, emit=False)
+        self.canvas.show_toast("Restoration controls reset", 1600)
+
+    def _on_restore_thresh_change(self, _value):
+        if self.restore_mask_active and self.image is not None:
+            self.restore_mask_timer.start()
+
+    def _toggle_restore_mask(self, checked):
+        if not checked:
+            self._clear_restore_mask_preview(restore_canvas=True)
+            self.status_left.setText("Defect mask preview closed")
+            return
+        if self.image is None:
+            self.btn_restore_mask.setChecked(False)
+            self.canvas.show_toast("Open an image first", 1600)
+            return
+        if self.btn_compare.isChecked():
+            self.btn_compare.setChecked(False)
+            self.canvas.set_compare_mode(False)
+        self.restore_mask_active = True
+        self._render_restore_mask_preview()
+
+    def _clear_restore_mask_preview(self, restore_canvas=True):
+        was_active = self.restore_mask_active
+        self.restore_mask_active = False
+        if hasattr(self, "restore_mask_timer"):
+            self.restore_mask_timer.stop()
+        if hasattr(self, "btn_restore_mask"):
+            self.btn_restore_mask.setChecked(False)
+        if hasattr(self, "restore_mask_info"):
+            self.restore_mask_info.hide()
+            self.restore_mask_info.setText("")
+        if was_active and restore_canvas:
+            self._refresh_canvas_display()
+
+    def _render_restore_mask_preview(self):
+        if not self.restore_mask_active or self.image is None:
+            return
+        if self.btn_compare.isChecked():
+            self.btn_compare.setChecked(False)
+            self.canvas.set_compare_mode(False)
+
+        base = self._current_adjusted(self.preview_base)
+        settled = cv2.medianBlur(base, 3)
+        mask = scratch_mask(settled, threshold=self.s_restore_thresh.value(), ksize=7)
+        areas = scratch_count(mask)
+        pct = float(np.mean(mask > 0)) * 100.0
+
+        overlay = base.copy()
+        hit = mask > 0
+        if np.any(hit):
+            tint = np.array([90.0, 80.0, 245.0], dtype=np.float32)
+            overlay[hit] = np.clip(
+                overlay[hit].astype(np.float32) * 0.35 + tint * 0.65, 0, 255
+            ).astype(np.uint8)
+
+        h, w = self.image.shape[:2]
+        self.canvas.set_images(overlay, self.original, reset_view=False, logical_size=(w, h))
+        msg = f"Mask preview: {areas} areas ({pct:.2f}%)"
+        self.restore_mask_info.setText(msg)
+        self.restore_mask_info.show()
+        self.status_left.setText(msg)
+
+    def run_old_photo_restore(self):
+        if self.image is None:
+            self.canvas.show_toast("Open an image first", 1600)
+            return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
+
+        threshold = self.s_restore_thresh.value()
+        contrast_strength = self.s_restore_contrast.value()
+        sharp_strength = self.s_restore_sharp.value()
+        wb = self.t_restore_wb.isChecked()
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            source = self._current_adjusted(self.image)
+            result, report = old_photo_restore(
+                source,
+                threshold=threshold,
+                contrast_strength=contrast_strength,
+                sharp_strength=sharp_strength,
+                white_balance=wb,
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        self._push_history()
+        self._reset_slider_values()
+        self._set_active_image(result, reset_view=False)
+
+        areas = report["scratches_repaired"]
+        self.lbl_restore_areas.setText(
+            f"{areas} areas" if areas > 0 else "0 areas (clean photo)"
+        )
+        self.lbl_restore_cov.setText(f"{report['mask_coverage'] * 100.0:.2f}%")
+        steps = []
+        if contrast_strength > 0:
+            steps.append(f"CLAHE {contrast_strength}%")
+        if sharp_strength > 0:
+            steps.append(f"Sharp {sharp_strength}%")
+        self.lbl_restore_tone.setText(" + ".join(steps) if steps else "Original L")
+        wb_text = "Grey-World Applied" if wb else "Original Preserved"
+        self.lbl_restore_wb.setText(wb_text)
+        self.lbl_restore_wb.setStyleSheet(
+            f"color: {C_SUCCESS if wb else C_TEXT_SEC}; font-family: 'Consolas', 'Segoe UI'; font-size: 11px; font-weight: 600; border: none;"
+        )
+        self.restore_report_empty.hide()
+        self.restore_report_body.show()
+
+        self.status_left.setText(
+            f"Photo restored · {areas} scratch areas repaired ({report['mask_coverage'] * 100.0:.2f}%)"
+        )
+        self.canvas.show_toast(f"Photo restored · {areas} areas repaired", 2300)
 
     # -----------------------------------------------------------------------
     # Resize Controls
@@ -2872,6 +4061,8 @@ class PhotoEditorWindow(QMainWindow):
         w, h = self.spin_w.value(), self.spin_h.value()
         if w < 10 or h < 10:
             return
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         self._push_history()
         base = self._current_adjusted(self.image)
         interp = cv2.INTER_AREA if (w < base.shape[1] and h < base.shape[0]) else cv2.INTER_CUBIC
@@ -3023,11 +4214,15 @@ class PhotoEditorWindow(QMainWindow):
             return
 
         w, h = result.shape[1], result.shape[0]
+        self._clear_scan_corners()
+        self._clear_restore_mask_preview(restore_canvas=False)
         if self.image is None:
             self.original = result.copy()
             self.history = []
             self.redo_stack = []
             self.name = "qwen.png"
+            self._reset_scan_report()
+            self._reset_restore_report()
             self._reset_slider_values()
             self._set_active_image(result.copy(), reset_view=True)
         else:
