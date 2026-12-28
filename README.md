@@ -1,12 +1,12 @@
 # Photo Editor
 
-A desktop photo editor written in Python with OpenCV and a Tkinter interface. It
-implements the filters covered in the Digital Image Processing course (CSE 281)
-and adds three larger filters on top of them: document scanning, old-photo
-restoration and fruit damage detection.
+A desktop photo editor written in Python with OpenCV and a Qt interface built
+with PySide6. It implements the filters covered in the Digital Image Processing
+course (CSE 281) and includes tools for document scanning and old-photo
+restoration.
 
-Everything lives in one file, `editor.py`. The interface is a filter panel on the
-left and the image on the right, with a live preview, undo and reset.
+The app code is in one file, `editor.py`. The interface has a tool panel on the
+left and an image canvas on the right, with a live preview, undo and reset.
 
 ## What it does
 
@@ -30,10 +30,10 @@ that update the preview while you drag and apply on release.
 **Editing** - rotate left and right, flip horizontally and vertically, resize,
 undo (also Ctrl+Z), reset.
 
-**Bonus filters** - three filters that go past the curriculum. Each one reports
-what it found in the panel under the buttons.
+**Additional image tools** - document scanning and old-photo restoration, with
+a report for each.
 
-## The three bonus filters
+## Additional image tools
 
 ### Document scan
 
@@ -58,47 +58,35 @@ Turns a phone photo of a page into a flat, readable scan.
 Removes grain, dots and scratches from a scanned print, then lifts the tone.
 
 1. A median pass first, to settle the grain.
-2. Speckle mask: a pixel is flagged when it is more than 15 levels brighter or
-   darker than the median of its neighbourhood, dilated by 3x3. Dots, grain and
-   long scratches are all bright against their local median, so one rule catches
-   all three.
+2. Speckle mask: by default, a pixel is flagged when it is more than 15 levels
+   brighter or darker than the median of its neighbourhood, then dilated by
+   3x3. The threshold can be changed in the app. This catches dots, grain and
+   scratches that differ from their local median.
 3. Inpaint the flagged pixels (Navier-Stokes), then a second median pass.
-4. On the L channel: percentile stretch, CLAHE, then an unsharp mask. Colour is
-   left alone.
-5. Grey-world white balance on the result.
+4. On the L channel: percentile stretch, CLAHE, then an unsharp mask. The colour
+   channels are left unchanged during those steps.
+5. Optionally apply grey-world white balance to the result; it is enabled by
+   default.
 
 The panel reports how many scratch areas were repaired.
 
-### Fruit damage
-
-Finds damaged patches on a piece of fruit and boxes them.
-
-1. Skin mask: saturated, reasonably bright pixels, closed to fill gaps.
-2. Fill the holes that belong to the fruit (specular highlights, stickers) while
-   keeping the gaps that are genuinely background.
-3. Compare every pixel with the fruit's own colour statistics in LAB - its
-   median chroma, colour purity and lightness - instead of a fixed colour range.
-   Bruises, mould and rot are what sits far from that median.
-4. Clean up with an opening and a close, drop areas under 1.2% of the fruit, and
-   draw a box around each remaining patch.
-5. Report the damaged percentage and the number of patches.
-
-Because the thresholds are relative to each fruit, it works on green apples as
-well as oranges, and it does not box a specular highlight.
-
 ## Running it
 
-Python 3.10 or newer.
+Python 3.10 or newer for manual setup. The included Windows launcher uses
+Python 3.12.
 
 ```bash
 pip install -r requirements.txt
 python editor.py
 ```
 
-`requirements.txt` is OpenCV, NumPy and Pillow. Tkinter ships with Python; on
-Linux you may need your distribution's `python3-tk` package.
+`requirements.txt` installs OpenCV, NumPy, Pillow, and PySide6-Essentials. The
+app uses Qt through PySide6; it does not use Tkinter.
 
-Open an image with **Open image**, apply filters, and save as PNG or JPG.
+On Windows, `run_editor.bat` creates a Python 3.12 environment if needed,
+installs the requirements if needed, and launches `editor.py`.
+
+Use **Open** to load an image, apply filters, and save as PNG, JPG, or WebP.
 
 ## Layout
 
@@ -112,13 +100,13 @@ editor.py
 ├── document scan          page_corners, paper_quad, warp_paper, scan_binarize,
 │                          document_enhance, blur_report
 ├── restore                scratch_mask, scratch_count, old_photo_restore
-├── fruit                  fruit_skin, fruit_mask, fruit_damage
-└── interface              App, ScrollPanel
+└── interface              PhotoEditorWindow, ImageCanvas
 ```
 
 ## Notes
 
-- The interface is Tkinter, so it opens a window; there is no command-line mode.
+- The interface is Qt/PySide6, so it opens a desktop window; there is no
+  command-line mode.
 - Document scan works best on a page that fills a good part of the frame and
   contrasts with the surface under it.
 - Restore is tuned for scanned prints. On a clean digital photo the speckle mask
