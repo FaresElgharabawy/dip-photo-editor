@@ -64,9 +64,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# ---------------------------------------------------------------------------
-# Design Tokens
-# ---------------------------------------------------------------------------
 
 C_BG = "#0c0d11"
 C_CHROME = "#121318"
@@ -92,9 +89,6 @@ IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 MAX_HISTORY = 20
 
-# ---------------------------------------------------------------------------
-# Image Processing Core
-# ---------------------------------------------------------------------------
 
 def to_gray(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -220,9 +214,6 @@ FILTERS = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Document Scan Core
-# ---------------------------------------------------------------------------
 
 def order_corners(pts):
     pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
@@ -278,7 +269,6 @@ def paper_quad(img):
         scaled[:, 1] = np.clip(scaled[:, 1] * sy, 0, h - 1)
         return order_corners(scaled)
 
-    # Pass 1: Canny edges and contours
     gray = to_gray(work)
     for blur_k, c_lo, c_hi, close_k in (
         ((5, 5), 50, 150, 5),
@@ -299,7 +289,6 @@ def paper_quad(img):
                 if len(approx) == 4 and _is_valid_quad(approx, work_area):
                     return _scale_back(approx.reshape(4, 2))
 
-    # Pass 2: Fallback to largest low-saturation bright region in HSV
     hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
     _, s, v = cv2.split(hsv)
     close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
@@ -440,7 +429,6 @@ def document_enhance(img, auto_crop=True, mode="bw", margin=0.03, custom_corners
         outline_status = "Warp disabled"
         page_detected = False
 
-    # Measure sharpness before binarization
     lap_var, verdict = blur_report(work)
 
     if mode == "color":
@@ -481,9 +469,6 @@ def document_enhance(img, auto_crop=True, mode="bw", margin=0.03, custom_corners
     return result, report
 
 
-# ---------------------------------------------------------------------------
-# Old Photo Restoration Core
-# ---------------------------------------------------------------------------
 
 def scratch_mask(img, threshold=15, ksize=7):
     gray = to_gray(img) if img.ndim == 3 else img
@@ -584,9 +569,6 @@ def bgr_to_pixmap(img):
     return QPixmap.fromImage(bgr_to_qimage(img))
 
 
-# ---------------------------------------------------------------------------
-# Local Qwen AI Backend (sd-cli)
-# ---------------------------------------------------------------------------
 
 SD_CLI = os.environ.get("SD_CLI", r"C:\qwen\sd-cli.exe")
 SD_MODEL = os.environ.get("SD_MODEL", r"C:\qwen\models\Qwen-Image-2.1-Turbo-AD-Q4_K.gguf")
@@ -709,9 +691,6 @@ def sd_generate(prompt, images, width, height, tell, cancel_event=None, proc_hol
         shutil.rmtree(folder, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# Crisp Vector Icons (QPainter — HiDPI safe, zero external assets)
-# ---------------------------------------------------------------------------
 
 def draw_icon(name, color=C_TEXT, size=20):
     pm = QPixmap(size * 2, size * 2)
@@ -750,7 +729,6 @@ def draw_icon(name, color=C_TEXT, size=20):
             p.setBrush(Qt.BrushStyle.NoBrush)
 
     elif name == "filters":
-        # 3 overlapping sparkle/circle rings
         p.drawEllipse(QPointF(c, s * 0.37), s * 0.2, s * 0.2)
         p.drawEllipse(QPointF(s * 0.37, s * 0.60), s * 0.2, s * 0.2)
         p.drawEllipse(QPointF(s * 0.63, s * 0.60), s * 0.2, s * 0.2)
@@ -949,9 +927,6 @@ def draw_icon(name, color=C_TEXT, size=20):
     return QIcon(pm)
 
 
-# ---------------------------------------------------------------------------
-# Custom Widgets
-# ---------------------------------------------------------------------------
 
 class SmoothSliderTrack(QWidget):
     valueChanged = Signal(int)
@@ -1025,12 +1000,10 @@ class SmoothSliderTrack(QWidget):
         pad = 9
         track_h = 4.0
 
-        # Background track
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#2a2f3c"))
         p.drawRoundedRect(QRectF(pad, cy - track_h / 2, self.width() - pad * 2, track_h), 2, 2)
 
-        # Center tick for bipolar sliders
         x_val = self._val_to_x(self._value)
         if self.low < 0 < self.high:
             x_zero = self._val_to_x(0)
@@ -1042,7 +1015,6 @@ class SmoothSliderTrack(QWidget):
             left = pad
             width = max(0.0, x_val - pad)
 
-        # Filled active bar
         enabled = self.isEnabled()
         if width > 0.5:
             if enabled:
@@ -1054,12 +1026,10 @@ class SmoothSliderTrack(QWidget):
                 p.setBrush(QColor("#3b4152"))
             p.drawRoundedRect(QRectF(left, cy - track_h / 2, width, track_h), 2, 2)
 
-        # Thumb glow when active/hovered
         if enabled and (self._hovered or self._dragging):
             p.setBrush(QColor(79, 140, 255, 58))
             p.drawEllipse(QPointF(x_val, cy), 10.5, 10.5)
 
-        # Thumb knob
         r = 6.8 if (enabled and (self._hovered or self._dragging)) else 5.8
         if enabled:
             p.setBrush(QColor("#ffffff"))
@@ -1208,7 +1178,7 @@ class HistogramWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(108)
-        self.curves = None  # (b, g, r, lum)
+        self.curves = None
         self.mean_lum = 0.0
 
     def update_image(self, img):
@@ -1238,7 +1208,6 @@ class HistogramWidget(QWidget):
 
         inner = rect.adjusted(10, 24, -10, -10)
 
-        # Header text
         p.setPen(QColor(C_TEXT_MUTED))
         f = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
         f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.8)
@@ -1254,7 +1223,6 @@ class HistogramWidget(QWidget):
                 f"AVG {int(self.mean_lum)}",
             )
 
-        # Vertical guide lines
         p.setPen(QPen(QColor("#1d212b"), 1))
         for q in (0.25, 0.5, 0.75):
             gx = inner.left() + inner.width() * q
@@ -1429,7 +1397,6 @@ class RailButton(QWidget):
             p.setBrush(QColor(C_ACCENT_SOFT))
             p.setPen(QPen(QColor("#2c477a"), 1))
             p.drawRoundedRect(rect, 11, 11)
-            # Active side pill
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(C_AI_START if self.icon_name == "ai" else C_ACCENT))
             p.drawRoundedRect(QRectF(0, 15, 3, 26), 1.5, 1.5)
@@ -1504,7 +1471,6 @@ class ReferenceThumb(QWidget):
         p.setPen(QPen(QColor(C_ACCENT if self._hovered else C_BORDER_LIGHT), 1.2))
         p.drawRoundedRect(rect, 8, 8)
 
-        # Index badge bottom-left
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(12, 13, 17, 210))
         p.drawRoundedRect(QRectF(5, self.height() - 20, 22, 15), 4, 4)
@@ -1512,7 +1478,6 @@ class ReferenceThumb(QWidget):
         p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         p.drawText(QRectF(5, self.height() - 20, 22, 15), Qt.AlignmentFlag.AlignCenter, f"#{self.index + 1}")
 
-        # Remove badge top-right
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(240, 96, 114, 230 if self._hovered else 180))
         p.drawEllipse(QPointF(self.width() - 12, 12), 8, 8)
@@ -1522,9 +1487,6 @@ class ReferenceThumb(QWidget):
         p.end()
 
 
-# ---------------------------------------------------------------------------
-# Interactive Studio Canvas
-# ---------------------------------------------------------------------------
 
 class ImageCanvas(QWidget):
     fileDropped = Signal(str)
@@ -1563,7 +1525,6 @@ class ImageCanvas(QWidget):
         self._build_overlays()
 
     def _build_overlays(self):
-        # Empty state hero card
         self.empty_card = QFrame(self)
         self.empty_card.setObjectName("emptyCard")
         self.empty_card.setFixedSize(410, 290)
@@ -1615,7 +1576,6 @@ class ImageCanvas(QWidget):
         hints.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 10px; margin-top: 6px;")
         el.addWidget(hints)
 
-        # Bottom floating zoom/compare pill
         self.hud = QFrame(self)
         self.hud.setObjectName("canvasHud")
         hl = QHBoxLayout(self.hud)
@@ -1649,7 +1609,6 @@ class ImageCanvas(QWidget):
         self.hud.adjustSize()
         self.hud.hide()
 
-        # Toast pill
         self.toast = QLabel(self)
         self.toast.setObjectName("toastPill")
         self.toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1658,7 +1617,6 @@ class ImageCanvas(QWidget):
         self.toast_timer.setSingleShot(True)
         self.toast_timer.timeout.connect(self.toast.hide)
 
-        # AI progress overlay card
         self.ai_overlay = QFrame(self)
         self.ai_overlay.setObjectName("aiOverlay")
         self.ai_overlay.setFixedWidth(360)
@@ -2036,13 +1994,11 @@ class ImageCanvas(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Studio backdrop
         grad = QRadialGradient(self.width() * 0.5, self.height() * 0.45, max(self.width(), self.height()) * 0.72)
         grad.setColorAt(0.0, QColor("#151821"))
         grad.setColorAt(1.0, QColor(C_BG))
         p.fillRect(self.rect(), grad)
 
-        # Subtle dot grid
         step = 26
         p.setPen(QColor(255, 255, 255, 11))
         for gx in range(step // 2, self.width(), step):
@@ -2052,7 +2008,6 @@ class ImageCanvas(QWidget):
         if self.after_pm is not None:
             rect = self._image_rect()
 
-            # Layered ambient drop shadow
             p.setPen(Qt.PenStyle.NoPen)
             for pad, alpha in ((18, 30), (10, 45), (4, 65)):
                 p.setBrush(QColor(0, 0, 0, alpha))
@@ -2063,24 +2018,20 @@ class ImageCanvas(QWidget):
             if self.compare_mode and self.before_pm is not None:
                 split_x = rect.left() + rect.width() * self.split_ratio
 
-                # Right side: After
                 p.save()
                 p.setClipRect(QRectF(split_x, rect.top(), rect.right() - split_x, rect.height()))
                 p.drawPixmap(rect, self.after_pm, QRectF(self.after_pm.rect()))
                 p.restore()
 
-                # Left side: Before
                 p.save()
                 p.setClipRect(QRectF(rect.left(), rect.top(), split_x - rect.left(), rect.height()))
                 p.drawPixmap(rect, self.before_pm, QRectF(self.before_pm.rect()))
                 p.restore()
 
-                # Subtle border around image
                 p.setPen(QPen(QColor("#2c3242"), 1))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(rect)
 
-                # Divider line & handle
                 p.setPen(QPen(QColor(0, 0, 0, 140), 4))
                 p.drawLine(QPointF(split_x, rect.top()), QPointF(split_x, rect.bottom()))
                 p.setPen(QPen(QColor("#ffffff"), 1.6))
@@ -2096,7 +2047,6 @@ class ImageCanvas(QWidget):
                 p.drawLine(QPointF(split_x + 3, hy - 4), QPointF(split_x + 7, hy))
                 p.drawLine(QPointF(split_x + 7, hy), QPointF(split_x + 3, hy + 4))
 
-                # Floating BEFORE / AFTER badges
                 self._draw_badge(p, rect.left() + 12, rect.top() + 12, "BEFORE")
                 self._draw_badge(p, rect.right() - 68, rect.top() + 12, "AFTER", accent=True)
             else:
@@ -2134,7 +2084,6 @@ class ImageCanvas(QWidget):
                         p.setBrush(QColor(C_ACCENT))
                         p.drawEllipse(pt, 2.2, 2.2)
 
-        # Drag-and-drop highlight overlay
         if self._drop_hover:
             p.setBrush(QColor(79, 140, 255, 22))
             p.setPen(QPen(QColor(C_ACCENT_HOVER), 2.5, Qt.PenStyle.DashLine))
@@ -2157,9 +2106,6 @@ class ImageCanvas(QWidget):
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
 
 
-# ---------------------------------------------------------------------------
-# Qwen Setup Info Dialog
-# ---------------------------------------------------------------------------
 
 class QwenStatusDialog(QDialog):
     def __init__(self, parent=None):
@@ -2218,9 +2164,6 @@ class QwenStatusDialog(QDialog):
         layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
 
 
-# ---------------------------------------------------------------------------
-# Main Application Window
-# ---------------------------------------------------------------------------
 
 def section_label(text):
     lbl = QLabel(text)
@@ -2250,7 +2193,7 @@ TAB_AI = 5
 
 class PhotoEditorWindow(QMainWindow):
     aiStatusSignal = Signal(str)
-    aiFinishedSignal = Signal(object, str)  # (result_img_or_None, error_or_empty)
+    aiFinishedSignal = Signal(object, str)
 
     def __init__(self):
         super().__init__()
@@ -2273,11 +2216,11 @@ class PhotoEditorWindow(QMainWindow):
         self.restore_mask_active = False
 
         self.ai_busy = False
-        self.ai_mode = 0  # 0=text2img, 1=edit, 2=multi
+        self.ai_mode = 0
         self.ai_start_time = 0.0
         self.ai_cancel_event = threading.Event()
         self.ai_proc_holder = {"proc": None}
-        self.multi_refs = []  # list of (path, img)
+        self.multi_refs = []
 
         self.ai_tick_timer = QTimer(self)
         self.ai_tick_timer.timeout.connect(self._update_ai_timer)
@@ -2347,7 +2290,6 @@ class PhotoEditorWindow(QMainWindow):
         hl.setContentsMargins(14, 0, 14, 0)
         hl.setSpacing(8)
 
-        # Brand
         logo = QLabel()
         logo.setPixmap(draw_icon("logo", size=28).pixmap(28, 28))
         hl.addWidget(logo)
@@ -2367,7 +2309,6 @@ class PhotoEditorWindow(QMainWindow):
 
         hl.addStretch()
 
-        # Center file info pill
         self.file_pill = QLabel("No image loaded")
         self.file_pill.setObjectName("filePill")
         self.file_pill.setFixedHeight(28)
@@ -2376,7 +2317,6 @@ class PhotoEditorWindow(QMainWindow):
 
         hl.addStretch()
 
-        # Right toolbar controls
         self.btn_open = QPushButton("Open")
         self.btn_open.setObjectName("toolBtn")
         self.btn_open.setIcon(draw_icon("open", C_TEXT, 16))
@@ -2473,7 +2413,6 @@ class PhotoEditorWindow(QMainWindow):
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(0)
 
-        # Panel header
         hdr = QFrame()
         hdr.setFixedHeight(44)
         hdr.setStyleSheet(f"border-bottom: 1px solid {C_BORDER};")
@@ -2490,7 +2429,6 @@ class PhotoEditorWindow(QMainWindow):
         hh.addWidget(self.inspector_sub)
         vl.addWidget(hdr)
 
-        # Scrollable stack
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -2957,7 +2895,6 @@ class PhotoEditorWindow(QMainWindow):
     def _build_ai_tab(self):
         page, vl = self._make_tab_page()
 
-        # Readiness badge
         self.ai_status_btn = QPushButton("Checking Qwen setup...")
         self.ai_status_btn.setObjectName("statusPillBtn")
         self.ai_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2990,7 +2927,6 @@ class PhotoEditorWindow(QMainWindow):
         self.ai_mode_desc.setStyleSheet(f"color: {C_TEXT_SEC}; font-size: 11px;")
         vl.addWidget(self.ai_mode_desc)
 
-        # Multi-ref container
         self.multi_card = QFrame()
         self.multi_card.setObjectName("groupCard")
         ml = QVBoxLayout(self.multi_card)
@@ -3441,9 +3377,6 @@ class PhotoEditorWindow(QMainWindow):
             self._clear_restore_mask_preview(restore_canvas=True)
             self.status_left.setText("Defect mask preview closed")
 
-    # -----------------------------------------------------------------------
-    # Navigation & State Helpers
-    # -----------------------------------------------------------------------
 
     def _select_tab(self, index):
         if index != TAB_SCAN:
@@ -3585,9 +3518,6 @@ class PhotoEditorWindow(QMainWindow):
             self.histogram.update_image(self.preview_base)
         self._update_action_states()
 
-    # -----------------------------------------------------------------------
-    # File Operations
-    # -----------------------------------------------------------------------
 
     def open_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open Image", "", IMAGE_FILTER)
@@ -3641,9 +3571,6 @@ class PhotoEditorWindow(QMainWindow):
         self.status_left.setText(f"Saved {fname}")
         self.canvas.show_toast(f"Saved {fname}")
 
-    # -----------------------------------------------------------------------
-    # Live Adjustments, Filters & Transforms
-    # -----------------------------------------------------------------------
 
     def _reset_slider_values(self):
         self.quiet = True
@@ -3780,9 +3707,6 @@ class PhotoEditorWindow(QMainWindow):
         self.btn_compare.setChecked(True)
         self._toggle_compare(True)
 
-    # -----------------------------------------------------------------------
-    # Document Scan Controls
-    # -----------------------------------------------------------------------
 
     def _set_scan_mode(self, mode_id):
         modes = [
@@ -3896,9 +3820,6 @@ class PhotoEditorWindow(QMainWindow):
         )
         self.canvas.show_toast(f"Document scanned · {verdict} ({report['method']})", 2300)
 
-    # -----------------------------------------------------------------------
-    # Old Photo Restoration Controls
-    # -----------------------------------------------------------------------
 
     def _reset_restore_report(self):
         self.restore_report_empty.show()
@@ -4024,9 +3945,6 @@ class PhotoEditorWindow(QMainWindow):
         )
         self.canvas.show_toast(f"Photo restored · {areas} areas repaired", 2300)
 
-    # -----------------------------------------------------------------------
-    # Resize Controls
-    # -----------------------------------------------------------------------
 
     def _toggle_aspect_lock(self, checked):
         self.aspect_locked = checked
@@ -4072,9 +3990,6 @@ class PhotoEditorWindow(QMainWindow):
         self.status_left.setText(f"Resized to {w} × {h} px")
         self.canvas.show_toast(f"Resized {w} × {h}")
 
-    # -----------------------------------------------------------------------
-    # Qwen AI Studio
-    # -----------------------------------------------------------------------
 
     def _add_multi_refs(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Select Reference Images", "", IMAGE_FILTER)
